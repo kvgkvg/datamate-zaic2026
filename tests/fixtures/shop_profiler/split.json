@@ -1,0 +1,381 @@
+{
+  "profile": {
+    "shop": "fixture_split",
+    "tables": [
+      {
+        "name": "sales",
+        "role": "orders",
+        "sources": [
+          {
+            "name": "heads_1.csv"
+          },
+          {
+            "name": "heads_2.csv"
+          }
+        ]
+      },
+      {
+        "name": "items",
+        "role": "lines",
+        "sources": [
+          {
+            "name": "items_1.csv"
+          },
+          {
+            "name": "items_2.csv"
+          }
+        ]
+      },
+      {
+        "name": "catalog",
+        "role": "products",
+        "sources": [
+          {
+            "name": "catalog.csv"
+          }
+        ]
+      },
+      {
+        "name": "people",
+        "role": "customers",
+        "sources": [
+          {
+            "name": "people.csv"
+          }
+        ]
+      },
+      {
+        "name": "repairs",
+        "role": "other:repairs",
+        "sources": [
+          {
+            "name": "repairs.csv"
+          }
+        ],
+        "description": "Repair jobs"
+      }
+    ],
+    "mappings": {
+      "sales": {
+        "columns": {
+          "heads_1.csv": {
+            "Ticket": {
+              "field": "order_id",
+              "description": "Synthetic README description"
+            },
+            "When": {
+              "field": "order_date",
+              "description": "Synthetic README description"
+            },
+            "State": {
+              "field": "status",
+              "description": "Synthetic README description"
+            },
+            "Buyer": {
+              "field": "customer_id",
+              "description": "Synthetic README description"
+            },
+            "Total": {
+              "field": "goods_total",
+              "description": "Synthetic README description"
+            },
+            "Tender": {
+              "field": "payment_method",
+              "description": "Synthetic README description"
+            }
+          },
+          "heads_2.csv": {
+            "Ticket": {
+              "field": "order_id",
+              "description": "Synthetic README description"
+            },
+            "When": {
+              "field": "order_date",
+              "description": "Synthetic README description"
+            },
+            "State": {
+              "field": "status",
+              "description": "Synthetic README description"
+            },
+            "Buyer": {
+              "field": "customer_id",
+              "description": "Synthetic README description"
+            },
+            "Total": {
+              "field": "goods_total",
+              "description": "Synthetic README description"
+            },
+            "Tender": {
+              "field": "payment_method",
+              "description": "Synthetic README description"
+            }
+          }
+        }
+      },
+      "items": {
+        "columns": {
+          "items_1.csv": {
+            "Ticket": {
+              "field": "order_id",
+              "description": "Synthetic README description"
+            },
+            "SKU": {
+              "field": "product_id",
+              "description": "Synthetic README description"
+            },
+            "Count": {
+              "field": "qty",
+              "description": "Synthetic README description"
+            },
+            "U": {
+              "field": "unit",
+              "description": "Synthetic README description"
+            },
+            "Each": {
+              "field": "unit_price",
+              "description": "Synthetic README description"
+            },
+            "Amount": {
+              "field": "line_amount",
+              "description": "Synthetic README description"
+            },
+            "Memo!": {
+              "field": "extra",
+              "description": "Original line memo"
+            }
+          },
+          "items_2.csv": {
+            "Ticket": {
+              "field": "order_id",
+              "description": "Synthetic README description"
+            },
+            "SKU": {
+              "field": "product_id",
+              "description": "Synthetic README description"
+            },
+            "Count": {
+              "field": "qty",
+              "description": "Synthetic README description"
+            },
+            "U": {
+              "field": "unit",
+              "description": "Synthetic README description"
+            },
+            "Each": {
+              "field": "unit_price",
+              "description": "Synthetic README description"
+            },
+            "Amount": {
+              "field": "line_amount",
+              "description": "Synthetic README description"
+            },
+            "Memo!": {
+              "field": "extra",
+              "description": "Original line memo"
+            }
+          }
+        }
+      },
+      "catalog": {
+        "columns": {
+          "catalog.csv": {
+            "SKU": {
+              "field": "product_id",
+              "description": "Synthetic README description"
+            },
+            "Title": {
+              "field": "name",
+              "description": "Synthetic README description"
+            },
+            "Base": {
+              "field": "base_unit",
+              "description": "Synthetic README description"
+            }
+          }
+        }
+      },
+      "people": {
+        "columns": {
+          "people.csv": {
+            "Code": {
+              "field": "customer_id",
+              "description": "Synthetic README description"
+            },
+            "Title": {
+              "field": "name",
+              "description": "Synthetic README description"
+            },
+            "Tel": {
+              "field": "phone",
+              "description": "Synthetic README description"
+            }
+          }
+        }
+      },
+      "repairs": {
+        "columns": {
+          "repairs.csv": {
+            "Device": {
+              "field": "extra",
+              "description": "Device repaired"
+            },
+            "Issue": {
+              "field": "extra",
+              "description": "Reported fault"
+            }
+          }
+        }
+      }
+    },
+    "rules": {
+      "sales": {
+        "value_maps": {
+          "status": {
+            "done": "completed"
+          },
+          "payment_method": {
+            "notes": "cash"
+          }
+        },
+        "walkin_field": "customer_id",
+        "walkin_tokens": [
+          "WALK"
+        ]
+      }
+    },
+    "units": {
+      "conversions": [
+        {
+          "product": "P1",
+          "unit": "box",
+          "factor_to_base": 2
+        }
+      ]
+    },
+    "date_range": {
+      "first": "2025-06-01",
+      "last": "2025-06-30"
+    }
+  },
+  "sources": {
+    "heads_1.csv": [
+      [
+        "Ticket",
+        "When",
+        "State",
+        "Buyer",
+        "Total",
+        "Tender"
+      ],
+      [
+        "A1",
+        "1 thg 6 2025",
+        "done",
+        "C1",
+        "38,000",
+        "notes"
+      ]
+    ],
+    "heads_2.csv": [
+      [
+        "Ticket",
+        "When",
+        "State",
+        "Buyer",
+        "Total",
+        "Tender"
+      ],
+      [
+        "A2",
+        "02/06/2025",
+        "done",
+        "WALK",
+        "38.000",
+        "notes"
+      ]
+    ],
+    "items_1.csv": [
+      [
+        "Ticket",
+        "SKU",
+        "Count",
+        "U",
+        "Each",
+        "Amount",
+        "Memo!"
+      ],
+      [
+        "A1",
+        "P1",
+        "1",
+        "box",
+        "38k",
+        "38000",
+        "keep me"
+      ],
+      [
+        "A1",
+        "P1",
+        "1",
+        "box",
+        "38k",
+        "38000",
+        "keep me"
+      ]
+    ],
+    "items_2.csv": [
+      [
+        "Ticket",
+        "SKU",
+        "Count",
+        "U",
+        "Each",
+        "Amount",
+        "Memo!"
+      ],
+      [
+        "A2",
+        "P1",
+        "2",
+        "piece",
+        "19000đ",
+        "38.000",
+        "second"
+      ]
+    ],
+    "catalog.csv": [
+      [
+        "SKU",
+        "Title",
+        "Base"
+      ],
+      [
+        "P1",
+        "Widget",
+        "piece"
+      ]
+    ],
+    "people.csv": [
+      [
+        "Code",
+        "Title",
+        "Tel"
+      ],
+      [
+        "C1",
+        "Example buyer",
+        "001234"
+      ]
+    ],
+    "repairs.csv": [
+      [
+        "Device",
+        "Issue"
+      ],
+      [
+        "Device X",
+        "screen"
+      ]
+    ]
+  }
+}

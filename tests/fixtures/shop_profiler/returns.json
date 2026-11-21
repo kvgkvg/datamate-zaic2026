@@ -1,0 +1,269 @@
+{
+  "profile": {
+    "shop": "fixture_returns",
+    "tables": [
+      {
+        "name": "sales",
+        "role": "orders",
+        "sources": [
+          {
+            "name": "sales.csv",
+            "year": 2025
+          }
+        ]
+      },
+      {
+        "name": "items",
+        "role": "lines",
+        "sources": [
+          {
+            "name": "items.csv"
+          }
+        ]
+      },
+      {
+        "name": "returns",
+        "role": "other:return_rows",
+        "sources": [
+          {
+            "name": "returns.csv"
+          }
+        ]
+      }
+    ],
+    "mappings": {
+      "sales": {
+        "columns": {
+          "sales.csv": {
+            "Key": {
+              "field": "order_id",
+              "description": "Synthetic README description"
+            },
+            "Day": {
+              "field": "order_date",
+              "description": "Synthetic README description"
+            },
+            "Flag": {
+              "field": "status",
+              "description": "Synthetic README description"
+            },
+            "Comment": {
+              "field": "note",
+              "description": "Synthetic README description"
+            },
+            "Guest": {
+              "field": "is_walkin",
+              "description": "Synthetic README description",
+              "kind": "bool"
+            }
+          }
+        }
+      },
+      "items": {
+        "columns": {
+          "items.csv": {
+            "Key": {
+              "field": "order_id",
+              "description": "Synthetic README description"
+            },
+            "Item": {
+              "field": "product_id",
+              "description": "Synthetic README description"
+            },
+            "Qty": {
+              "field": "qty",
+              "description": "Synthetic README description"
+            },
+            "Back": {
+              "field": "returned_qty",
+              "description": "Synthetic README description"
+            },
+            "Price": {
+              "field": "unit_price",
+              "description": "Synthetic README description"
+            },
+            "Sum": {
+              "field": "line_amount",
+              "description": "Synthetic README description"
+            },
+            "Lot ref": {
+              "field": "extra",
+              "description": "Original lot reference"
+            }
+          }
+        }
+      },
+      "returns": {
+        "columns": {
+          "returns.csv": {
+            "Key": {
+              "field": "order_id",
+              "description": "Synthetic README description"
+            },
+            "Item": {
+              "field": "product_id",
+              "description": "Synthetic README description"
+            },
+            "Qty": {
+              "field": "qty",
+              "description": "Synthetic README description"
+            }
+          }
+        }
+      }
+    },
+    "rules": {
+      "sales": {
+        "value_maps": {
+          "status": {
+            "ok": "completed",
+            "back": "returned"
+          },
+          "is_walkin": {
+            "yes": "true",
+            "no": "false"
+          }
+        },
+        "fill_down": [
+          "order_id",
+          "order_date",
+          "status",
+          "note",
+          "is_walkin"
+        ],
+        "return_methods": [
+          "status_value",
+          "note_text"
+        ],
+        "return_note_tokens": [
+          "refund"
+        ]
+      },
+      "items": {
+        "fill_down": [
+          "order_id"
+        ],
+        "return_methods": [
+          "negative_qty",
+          "returned_qty_col",
+          "separate_return_table"
+        ],
+        "separate_return_table": "returns"
+      }
+    },
+    "units": {
+      "quantities_are_base": true
+    },
+    "date_range": {
+      "first": "2025-06-01",
+      "last": "2025-06-30"
+    }
+  },
+  "sources": {
+    "sales.csv": [
+      [
+        "Key",
+        "Day",
+        "Flag",
+        "Comment",
+        "Guest"
+      ],
+      [
+        "C1",
+        "01/06",
+        "ok",
+        "",
+        "yes"
+      ],
+      [
+        "C2",
+        "02/06",
+        "ok",
+        "refund requested",
+        "no"
+      ],
+      [
+        "C3",
+        "03/06",
+        "ok",
+        "",
+        "no"
+      ],
+      [
+        "C4",
+        "04/06",
+        "ok",
+        "",
+        "no"
+      ]
+    ],
+    "items.csv": [
+      [
+        "Key",
+        "Item",
+        "Qty",
+        "Back",
+        "Price",
+        "Sum",
+        "Lot ref"
+      ],
+      [
+        "C1",
+        "P3",
+        "2",
+        "1",
+        "1,5",
+        "3",
+        "L1"
+      ],
+      [
+        "",
+        "P4",
+        "1",
+        "0",
+        "1.5",
+        "1.5",
+        "L2"
+      ],
+      [
+        "C2",
+        "P3",
+        "-1",
+        "0",
+        "1,5",
+        "-1,5",
+        "L1"
+      ],
+      [
+        "C3",
+        "P3",
+        "1",
+        "0",
+        "1.5",
+        "1.5",
+        "L1"
+      ],
+      [
+        "C4",
+        "P3",
+        "1",
+        "0",
+        "1.5",
+        "1.5",
+        "L1"
+      ]
+    ],
+    "returns.csv": [
+      [
+        "Key",
+        "Item",
+        "Qty"
+      ],
+      [
+        "C3",
+        "P3",
+        "1"
+      ]
+    ]
+  }
+}

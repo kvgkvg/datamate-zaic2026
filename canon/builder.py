@@ -1,0 +1,460 @@
+"""Deterministic profile execution / Chuẩn hóa theo profile, không đoán tên cột."""
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+import unicodedata
+
+import pandas as pd
+
+from canon.profile import Profile
+from canon.schema import BOOLEANS, DATES, NUMBERS, TABLES
+from scripts.inventory import read_shop, reader
+
+
+def slug(value):
+    text = unicodedata.normalize('NFKD', value.replace('đ', 'd').replace('Đ', 'D'))
+    return re.sub(r'[^a-z0-9]+', '_', text.encode('ascii', 'ignore').decode().lower()).strip('_') or 'column'
+
+
+def extra_names(columns):
+    """Stable collision-safe extension names, shared with the profiler."""
+    names = {c: 'x_' + slug(c) for c in columns}
+    for c, name in list(names.items()):
+        if list(names.values()).count(name) > 1 or sum('x_' + slug(k) == name for k in columns) > 1:
+            names[c] = name + '_' + hashlib.sha256(c.encode()).hexdigest()[:8]
+    return names
+
+
+def present(value):
+    if value is None:
+        return False
+    if isinstance(value, (dict, list)):
+        return True
+    return not pd.isna(value) and str(value).strip() != ''
+
+
+def sample(frame):
+    """JSON-safe failing examples, including datetimes and missing cells."""
+    return json.loads(frame.head(5).to_json(orient='records', date_format='iso', force_ascii=False))
+
+
+def number(value, decimal='auto', quantity=False):
+    if not present(value):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if math.isfinite(value) else None
+    text = str(value).strip().lower().replace('\u00a0', '').replace(' ', '')
+    negative = text.startswith('(') and text.endswith(')')
+    text = text.strip('()')
+    match = re.match(r'^[₫đ$€£]*([+-]?(?:\d[\d.,]*|[.,]\d+))(.*)$', text)
+    if not match:
+        return None
+    raw, suffix = match.groups()
+    multiplier = 1
+    if not quantity:
+        if suffix in ('k', 'kđ'):
+            multiplier = 1000
+        elif suffix in ('tr', 'triệu'):
+            multiplier = 1000000
+        elif suffix not in ('', 'đ', '₫', 'vnd', '$', '€', '£'):
+            return None
+    if decimal != 'auto':
+        raw = raw.replace(',' if decimal == '.' else '.', '').replace(decimal, '.')
+    elif ',' in raw and '.' in raw:
+        dec = ',' if raw.rfind(',') > raw.rfind('.') else '.'
+        raw = raw.replace('.' if dec == ',' else ',', '').replace(dec, '.')
+    elif ',' in raw or '.' in raw:
+        separator = ',' if ',' in raw else '.'
+        pieces = raw.lstrip('+-').split(separator)
+        if len(pieces) > 1 and all(len(p) == 3 for p in pieces[1:]):
+            raw = raw.replace(separator, '')
+        elif len(pieces) == 2:
+            raw = raw.replace(separator, '.')
+        else:
+            return None
+    try:
+        result = float(raw) * multiplier * (-1 if negative else 1)
+        return result if math.isfinite(result) else None
+    except ValueError:
+        return None
+
+
+def parse_date(value, hint=None, year=None):
+    if not present(value):
+        return None
+    if isinstance(value, (date, datetime, pd.Timestamp)):
+        return pd.Timestamp(value)
+    text = str(value).strip()
+    try:
+        if re.fullmatch(r'\d{5}(?:\.\d+)?', text):
+            return pd.Timestamp(datetime(1899, 12, 30) + timedelta(days=float(text)))
+        text = re.sub(r'(\d+)\s+thg\s+(\d+)\s+(\d{4})', r'\1/\2/\3', text, flags=re.I)
+        if hint and hint.date_format:
+            return pd.Timestamp(datetime.strptime(text, hint.date_format))
+        if re.fullmatch(r'\d{1,2}[-/]\d{1,2}', text):
+            if year is None:
+                return None
+            text += '/' + str(year)
+        # Never use today's year for incomplete dates.
+        if not re.search(r'\d{4}|\d{1,2}[-/]\d{1,2}[-/]\d{2}', text):
+            return None
+        iso = bool(re.match(r'^\d{4}[-/]', text))
+        return pd.Timestamp(pd.to_datetime(text, dayfirst=False if iso else (hint.dayfirst if hint else True), errors='raise'))
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def boolean(value):
+    if not present(value):
+        return None
+    return {'true': True, 'false': False, '1': True, '0': False}.get(str(value).strip().lower())
+
+
+def _source_frame(frame, source):
+    if source.header_row is None or source.header_row == frame.attrs.get('header_row'):
+        return frame.copy()
+    if frame.attrs.get('header_origin') == 'database schema':
+        raise ValueError('Header offsets do not apply to database schemas')
+    # Reconstruct original raw rows using the reader's lossless preamble metadata.
+    rows = frame.attrs.get('preamble', []) + [frame.attrs['original_columns']] + frame.values.tolist()
+    if frame.attrs.get('header_row') is None:
+        rows = frame.values.tolist()
+    index = source.header_row - 1
+    if index < 0 or index >= len(rows):
+        raise ValueError('Invalid header_row')
+    return reader._frame(rows[index + 1:], {}, rows[index])
+
+
+def _mapped(profile, table, frames, metrics):
+    parts = []
+    mapping = profile.mappings[table.name]
+    all_columns = {c for columns in mapping.columns.values() for c in columns}
+    extensions = extra_names(sorted(all_columns))
+    descriptions = profile.extra_columns.setdefault(table.name, {})
+    for source in table.sources:
+        frame = _source_frame(frames[source.name], source)
+        columns = mapping.columns[source.name]
+        if set(frame.columns) != set(columns):
+            raise ValueError(f'{table.name}/{source.name}: mapping must cover every source column')
+        targets = [c.field for c in columns.values() if c.field != 'extra']
+        if len(set(targets)) != len(targets):
+            raise ValueError(f'{table.name}/{source.name}: duplicate canonical targets')
+        allowed = TABLES[table.role].model_fields if table.role in TABLES else set().union(*(m.model_fields for m in TABLES.values()))
+        if set(targets) - set(allowed):
+            raise ValueError(f'{table.name}: invalid canonical fields {set(targets) - set(allowed)}')
+        out = pd.DataFrame(index=frame.index)
+        raw_out = pd.DataFrame(index=frame.index)
+        rule = profile.rules.get(table.name)
+        for column, hint in columns.items():
+            target = extensions[column] if hint.field == 'extra' else hint.field
+            raw_out[target] = frame[column].map(lambda v: str(v) if present(v) else None)
+            if hint.field == 'extra':
+                descriptions[target] = hint.description
+            values = frame[column].map(lambda v: str(v).strip() if present(v) else None)
+            if rule and target in rule.value_maps:
+                lookup = {}
+                for raw, mapped in rule.value_maps[target].items():
+                    key = raw.strip()
+                    if key in lookup and lookup[key] != mapped:
+                        raise ValueError(f'Conflicting value mappings after whitespace normalization: {target}')
+                    lookup[key] = mapped
+                values = values.map(lambda v: lookup.get(v, v) if v is not None else None)
+            kind = hint.kind
+            if kind == 'auto':
+                kind = 'number' if target in NUMBERS else 'date' if target in DATES else 'bool' if target in BOOLEANS else 'text'
+            if kind in ('number', 'money', 'qty'):
+                parsed = values.map(lambda v: number(v, hint.decimal, kind == 'qty'))
+                if kind == 'qty' and 'unit' not in targets:
+                    def unit(v):
+                        match = re.match(r'^\s*[+-]?[\d.,]+\s*(.*)$', str(v or ''))
+                        return match[1].strip() or None if match else None
+                    out['unit'] = values.map(unit)
+            elif kind == 'date':
+                parsed = values.map(lambda v: parse_date(v, hint, source.year))
+            elif kind == 'bool':
+                parsed = values.map(boolean)
+            else:
+                parsed = values
+                if target == 'aliases':
+                    def aliases(value):
+                        if not present(value):
+                            return []
+                        if hint.list_separator:
+                            return [part.strip() for part in value.split(hint.list_separator) if part.strip()]
+                        try:
+                            decoded = json.loads(value)
+                            if isinstance(decoded, list) and all(isinstance(v, str) for v in decoded):
+                                return decoded
+                        except (ValueError, TypeError):
+                            pass
+                        return [value]
+                    parsed = values.map(aliases)
+            nonempty = values.map(present)
+            success = parsed.map(present)
+            metrics.append(dict(table=table.name, source=source.name, column=column, field=target,
+                                total=int(nonempty.sum()), parsed=int((nonempty & success).sum()),
+                                examples=frame.loc[nonempty & ~success, column].head(5).tolist()))
+            out[target] = parsed
+        if rule and rule.fill_down:
+            # A new nonblank order id is an absolute boundary, including reused ids later.
+            if 'order_id' not in out:
+                raise ValueError('fill_down requires order_id')
+            boundaries = out['order_id'].map(present).cumsum()
+            for column in rule.fill_down:
+                if column in out:
+                    out[column] = out.groupby(boundaries, sort=False)[column].ffill()
+                    if column in raw_out:
+                        raw_out[column] = raw_out.groupby(boundaries, sort=False)[column].ffill()
+        out['_raw_signature'] = [json.dumps({k: v for k, v in row.items() if present(v)}, ensure_ascii=False, sort_keys=True)
+                                 for row in raw_out.to_dict('records')]
+        out['_source'] = source.name
+        parts.append(out)
+    return pd.concat(parts, ignore_index=True, sort=False)
+
+
+def _key(value):
+    return str(value).strip().casefold() if present(value) else None
+
+
+def _enrich(tables, role, master_role, foreign_id, foreign_name, master_id, master_name, fields):
+    if role not in tables or master_role not in tables:
+        return
+    frame, master = tables[role], tables[master_role]
+    ids, names = {}, {}
+    for record in master.to_dict('records'):
+        if present(record.get(master_id)):
+            ids.setdefault(_key(record[master_id]), []).append(record)
+        if present(record.get(master_name)):
+            names.setdefault(_key(record[master_name]), []).append(record)
+        for alias in record.get('aliases', []) if isinstance(record.get('aliases'), list) else []:
+            names.setdefault(_key(alias), []).append(record)
+    matches = []
+    for record in frame.to_dict('records'):
+        # Name fallback only when no code exists. Ambiguous names never guess.
+        candidates = ids.get(_key(record.get(foreign_id)), []) if present(record.get(foreign_id)) else names.get(_key(record.get(foreign_name)), [])
+        matches.append(candidates[0] if len(candidates) == 1 else {})
+    frame['_join_' + master_role] = [bool(r) for r in matches]
+    for destination, source in fields.items():
+        if destination not in frame:
+            frame[destination] = None
+        frame[destination] = [old if present(old) else match.get(source) for old, match in zip(frame[destination], matches)]
+
+
+def _conversion_factors(profile, tables):
+    records = [c.model_dump() for c in profile.units.conversions]
+    table_name = profile.units.table
+    if table_name:
+        logical = next((t for t in profile.tables if t.name == table_name), None)
+        key = logical.role if logical and logical.role in TABLES else 'other:' + table_name
+        if key not in tables:
+            raise ValueError(f'Missing unit conversion table {table_name}')
+        records += tables[key].to_dict('records')
+    definitions = {}
+    for r in records:
+        key = (_key(r.get('product')), _key(r.get('unit')))
+        definition = (number(r.get('factor_to_base')), _key(r.get('parent_unit')) if profile.units.chained else None)
+        if key in definitions and definitions[key] != definition:
+            raise ValueError(f'Conflicting unit conversions: {key}')
+        definitions[key] = definition
+    factors = {}
+    def resolve(key, trail):
+        if key in factors:
+            return factors[key]
+        if key in trail:
+            raise ValueError(f'Cyclic unit conversions: {key}')
+        factor, parent = definitions[key]
+        if factor is None or factor <= 0:
+            raise ValueError(f'Invalid unit conversion: {key}')
+        if parent:
+            parent_key = (key[0], parent)
+            if parent_key not in definitions:
+                raise ValueError(f'Missing parent unit: {parent_key}')
+            factor *= resolve(parent_key, trail | {key})
+        factors[key] = factor
+        return factor
+    for key in definitions:
+        resolve(key, set())
+    return factors
+
+
+def build(profile: Profile | dict, frames: dict[str, pd.DataFrame]):
+    """Return tables and measured diagnostics; no source-specific heuristics."""
+    if not isinstance(profile, Profile):
+        profile = Profile.model_validate(profile)
+    profile.extra_columns = {}
+    metrics, tables, logical_frames = [], {}, {}
+    for table in profile.tables:
+        frame = _mapped(profile, table, frames, metrics)
+        logical_frames[table.name] = frame
+        role = table.role if table.role in TABLES else 'other:' + table.name
+        tables[role] = pd.concat([tables[role], frame], ignore_index=True) if role in tables else frame
+    duplicates = 0
+    if 'lines' in tables:
+        lines = tables['lines']
+        # Exact duplicates only: distinct extra columns or line numbers survive.
+        mask = lines[['order_id', '_raw_signature']].duplicated()
+        duplicates = int(mask.sum())
+        tables['lines'] = lines.loc[~mask].reset_index(drop=True)
+    conflicts = 0
+    if 'orders' in tables:
+        orders = tables['orders']
+        if 'order_id' not in orders:
+            raise ValueError('orders requires order_id')
+        for _, group in orders.groupby('order_id', dropna=False):
+            conflicts += sum(group[c].dropna().nunique() > 1 for c in group if c in TABLES['orders'].model_fields)
+        grouped = orders.groupby('order_id', as_index=False, sort=False, dropna=False)
+        tables['orders'] = grouped.first()
+        # A flattened source can carry several distinct line extras on one order.
+        # Keep every value instead of silently retaining only the first line's cell.
+        for column in (c for c in orders if c.startswith('x_')):
+            values = grouped[column].agg(lambda s: list(dict.fromkeys(v for v in s if present(v))))
+            if any(len(v) > 1 for v in values[column]):
+                tables['orders'][column] = values[column]
+    for role, id_field, name_field in [('lines', 'product_id', 'product_name')]:
+        _enrich(tables, role, 'products', id_field, name_field, 'product_id', 'name',
+                dict(product_id='product_id', product_name='name', base_unit='base_unit'))
+    _enrich(tables, 'orders', 'customers', 'customer_id', 'customer_name', 'customer_id', 'name',
+            dict(customer_id='customer_id', customer_name='name', customer_phone='phone', customer_group='group'))
+    factors = _conversion_factors(profile, tables)
+    if 'lines' in tables:
+        lines = tables['lines']
+        def base_quantity(row):
+            if present(row.get('qty_base')):
+                return row['qty_base']
+            qty = row.get('qty')
+            if not present(qty):
+                return None
+            if profile.units.quantities_are_base:
+                return qty
+            unit = _key(row.get('unit'))
+            if unit and unit == _key(row.get('base_unit')):
+                return qty
+            product_keys = [row.get('product_id'), row.get('product_name'), '*']
+            for product in product_keys:
+                for candidate in [unit, re.split(r'\s+\d', unit)[0] if unit else None]:
+                    factor = factors.get((_key(product), candidate))
+                    if factor is not None:
+                        return qty * factor
+            return None
+        lines['qty_base'] = lines.apply(base_quantity, axis=1) if len(lines) else pd.Series(dtype=float)
+        if 'line_no' not in lines:
+            lines['line_no'] = lines.groupby('order_id', dropna=False).cumcount() + 1
+        if 'orders' in tables:
+            orders = tables['orders']
+            lines['_join_orders'] = lines['order_id'].isin(orders['order_id'])
+    # Rules execute on the logical table's canonical rows and affect matching orders.
+    for table in profile.tables:
+        rules = profile.rules.get(table.name)
+        if rules is None:
+            continue
+        role = table.role if table.role in TABLES else 'other:' + table.name
+        frame = tables[role]
+        source_mask = frame['_source'].isin([s.name for s in table.sources])
+        if table.role == 'orders':
+            if 'status' not in frame:
+                frame['status'] = None
+            if rules.default_status:
+                frame.loc[source_mask, 'status'] = frame.loc[source_mask, 'status'].fillna(rules.default_status)
+            if rules.walkin_field and rules.walkin_field in frame:
+                tokens = {_key(t) for t in rules.walkin_tokens}
+                frame.loc[source_mask, 'is_walkin'] = frame.loc[source_mask, rules.walkin_field].map(lambda v: _key(v) in tokens)
+        returned = pd.Series(False, index=frame.index)
+        if 'negative_qty' in rules.return_methods and 'qty' in frame:
+            returned |= frame['qty'].lt(0)
+        if 'returned_qty_col' in rules.return_methods and 'returned_qty' in frame:
+            returned |= frame['returned_qty'].abs().gt(0)
+        if 'note_text' in rules.return_methods and rules.return_note_field in frame:
+            returned |= frame[rules.return_note_field].map(lambda v: any(_key(t) in (_key(v) or '') for t in rules.return_note_tokens))
+        if 'status_value' in rules.return_methods and 'status' in frame:
+            returned |= frame['status'].eq('returned')
+        if 'separate_return_table' in rules.return_methods:
+            returns = logical_frames.get(rules.separate_return_table)
+            if returns is None:
+                raise ValueError('Missing separate return table')
+            if 'order_id' in frame and 'order_id' in returns:
+                returned |= frame['order_id'].isin(returns['order_id'])
+            if table.role == 'lines' and 'qty' in returns:
+                keys = [k for k in ('order_id', 'product_id', 'product_name') if k in returns and k in frame]
+                if 'product_id' in keys and 'product_name' in keys:
+                    keys.remove('product_name')
+                if len(keys) < 2:
+                    raise ValueError('Return lines require order and product keys')
+                amounts = returns.groupby(keys, dropna=False)['qty'].sum().abs()
+                frame['returned_qty'] = [max(abs(r['returned_qty']) if present(r.get('returned_qty')) else 0,
+                                             amounts.get(tuple(r[k] for k in keys), 0)) for r in frame.to_dict('records')]
+        returned &= source_mask
+        if 'orders' in tables and 'order_id' in frame:
+            orders = tables['orders']
+            if 'status' not in orders:
+                orders['status'] = None
+            orders.loc[orders['order_id'].isin(frame.loc[returned, 'order_id']), 'status'] = 'returned'
+    for role, frame in tables.items():
+        if role == 'orders' and 'source' not in frame:
+            frame['source'] = frame['_source']
+        if role == 'lines':
+            extras = [c for c in frame if c.startswith('x_')]
+            frame['extra'] = [{c: r[c] for c in extras if present(r[c])} for r in frame.to_dict('records')]
+        # Builder-only join flags and source lineage stay in diagnostics, not user tables.
+    diagnostics = dict(parse=metrics, duplicate_lines_removed=duplicates, order_conflicts=conflicts,
+                       join_coverage={f'{role}->{c[6:]}': dict(total=len(frame), matched=int(frame[c].sum()),
+                                      examples=sample(frame.loc[~frame[c], [k for k in frame if not k.startswith('_')]]))
+                                      for role, frame in tables.items() for c in frame if c.startswith('_join_')})
+    clean = {role: frame.drop(columns=[c for c in frame if c.startswith('_')]) for role, frame in tables.items()}
+    return clean, diagnostics
+
+
+def save_tables(tables, diagnostics, profile, destination):
+    """Publish manifest last; remove stale optional tables by manifest ownership."""
+    folder = Path(destination)
+    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        import pyarrow  # noqa: F401
+        extension = 'parquet'
+    except ImportError:
+        extension = 'pkl'
+    manifest = dict(tables={}, capabilities={role: role in tables for role in TABLES},
+                    other_tables={}, json_columns={}, diagnostics=diagnostics)
+    for role, frame in tables.items():
+        filename = ('other_' + slug(role[6:]) + '_' + hashlib.sha256(role.encode()).hexdigest()[:8] if role.startswith('other:') else role) + '.' + extension
+        path = folder / filename
+        if extension == 'parquet':
+            stored = frame.copy()
+            for column in stored:
+                if any(isinstance(value, (dict, list)) for value in stored[column]):
+                    stored[column] = stored[column].map(lambda v: json.dumps(v if present(v) else None, ensure_ascii=False))
+                    manifest['json_columns'].setdefault(role, []).append(column)
+            stored.to_parquet(path, index=False)
+        else:
+            frame.to_pickle(path)
+        manifest['tables'][role] = filename
+        if role.startswith('other:'):
+            manifest['other_tables'][role] = profile.extra_columns.get(role[6:], {})
+    old = folder / 'manifest.json'
+    if old.exists():
+        for filename in json.loads(old.read_text())['tables'].values():
+            if filename not in manifest['tables'].values():
+                (folder / Path(filename).name).unlink(missing_ok=True)
+    old.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')
+    return manifest
+
+
+def build_shop(profile, shop_folder, destination):
+    tables, diagnostics = build(profile, read_shop(shop_folder))
+    save_tables(tables, diagnostics, profile, destination)
+    return tables, diagnostics
+
+
+def load_tables(destination):
+    folder = Path(destination)
+    manifest = json.loads((folder / 'manifest.json').read_text())
+    tables = {role: pd.read_parquet(folder / name) if name.endswith('.parquet') else pd.read_pickle(folder / name)
+              for role, name in manifest['tables'].items()}
+    for role, columns in manifest.get('json_columns', {}).items():
+        for column in columns:
+            tables[role][column] = tables[role][column].map(json.loads)
+    return tables, manifest['diagnostics']

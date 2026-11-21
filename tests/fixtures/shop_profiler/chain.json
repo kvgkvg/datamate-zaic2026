@@ -1,0 +1,211 @@
+{
+  "profile": {
+    "shop": "fixture_chain",
+    "tables": [
+      {
+        "name": "sales",
+        "role": "orders",
+        "sources": [
+          {
+            "name": "sales.csv"
+          }
+        ]
+      },
+      {
+        "name": "items",
+        "role": "lines",
+        "sources": [
+          {
+            "name": "items.csv"
+          }
+        ]
+      },
+      {
+        "name": "catalog",
+        "role": "products",
+        "sources": [
+          {
+            "name": "catalog.csv"
+          }
+        ]
+      },
+      {
+        "name": "units",
+        "role": "unit_conversions",
+        "sources": [
+          {
+            "name": "units.csv"
+          }
+        ]
+      }
+    ],
+    "mappings": {
+      "sales": {
+        "columns": {
+          "sales.csv": {
+            "Ref": {
+              "field": "order_id",
+              "description": "Synthetic README description"
+            },
+            "Day": {
+              "field": "order_date",
+              "description": "Synthetic README description"
+            },
+            "Gross": {
+              "field": "goods_total",
+              "description": "Synthetic README description"
+            }
+          }
+        }
+      },
+      "items": {
+        "columns": {
+          "items.csv": {
+            "Ref": {
+              "field": "order_id",
+              "description": "Synthetic README description"
+            },
+            "Title": {
+              "field": "product_name",
+              "description": "Synthetic README description"
+            },
+            "Count": {
+              "field": "qty",
+              "description": "Synthetic README description",
+              "kind": "qty"
+            },
+            "Price": {
+              "field": "unit_price",
+              "description": "Synthetic README description"
+            },
+            "Gross": {
+              "field": "line_amount",
+              "description": "Synthetic README description"
+            }
+          }
+        }
+      },
+      "catalog": {
+        "columns": {
+          "catalog.csv": {
+            "Code": {
+              "field": "product_id",
+              "description": "Synthetic README description"
+            },
+            "Title": {
+              "field": "name",
+              "description": "Synthetic README description"
+            },
+            "Base": {
+              "field": "base_unit",
+              "description": "Synthetic README description"
+            }
+          }
+        }
+      },
+      "units": {
+        "columns": {
+          "units.csv": {
+            "Item": {
+              "field": "product",
+              "description": "Synthetic README description"
+            },
+            "Pack": {
+              "field": "unit",
+              "description": "Synthetic README description"
+            },
+            "Factor": {
+              "field": "factor_to_base",
+              "description": "Synthetic README description"
+            },
+            "Parent": {
+              "field": "parent_unit",
+              "description": "Synthetic README description"
+            }
+          }
+        }
+      }
+    },
+    "rules": {
+      "sales": {
+        "default_status": "completed"
+      }
+    },
+    "units": {
+      "table": "units",
+      "chained": true
+    },
+    "date_range": {
+      "first": "2025-01-01",
+      "last": "2025-12-31"
+    }
+  },
+  "sources": {
+    "sales.csv": [
+      [
+        "Ref",
+        "Day",
+        "Gross"
+      ],
+      [
+        "B1",
+        "45658",
+        "100.000"
+      ]
+    ],
+    "items.csv": [
+      [
+        "Ref",
+        "Title",
+        "Count",
+        "Price",
+        "Gross"
+      ],
+      [
+        "B1",
+        "Granules",
+        "1 bao 25kg",
+        "100000",
+        "100000"
+      ]
+    ],
+    "catalog.csv": [
+      [
+        "Code",
+        "Title",
+        "Base"
+      ],
+      [
+        "P2",
+        "Granules",
+        "kg"
+      ]
+    ],
+    "units.csv": [
+      [
+        "Item",
+        "Pack",
+        "Factor",
+        "Parent"
+      ],
+      [
+        "P2",
+        "bao",
+        "5",
+        "bag"
+      ],
+      [
+        "P2",
+        "bag",
+        "5",
+        "kg"
+      ],
+      [
+        "P2",
+        "kg",
+        "1",
+        ""
+      ]
+    ]
+  }
+}

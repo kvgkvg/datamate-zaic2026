@@ -1,0 +1,104 @@
+"""Stage CLI: prepare offline, optionally launch detached, explicitly collect."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+from canon.builder import build_shop, load_tables
+from canon.profile import Profile
+from canon.profiler import collect_stage, load_profile, prepare_stage, save_profile
+from canon.validate import validate, write_report
+from llm import batch
+from scripts.common import DATA_ROOT, ROOT
+from scripts.inventory import load_inventory, read_shop
+
+
+def shop_folder(data_root, inventory):
+    return Path(data_root) / inventory['split'] / 'data' / inventory['shop']
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='action', required=True)
+    stage = sub.add_parser('stage')
+    stage.add_argument('stage', choices=['A', 'B', 'C', 'build', 'validate', 'repair'])
+    stage.add_argument('--shops', default='all', help='all or comma-separated inventory shop IDs')
+    stage.add_argument('--artifacts', type=Path, default=ROOT / 'artifacts')
+    stage.add_argument('--data-root', type=Path, default=DATA_ROOT)
+    stage.add_argument('--launch', action='store_true', help='Explicit network action: push and launch detached')
+    stage.add_argument('--collect', action='store_true', help='Ingest local responses.jsonl without network')
+    stage.add_argument('--pull', action='store_true', help='Explicit network action: pull the launched job before collection')
+    stage.add_argument('--remote-dir', default='/marimo/work/shop_profiler')
+    stage.add_argument('--concurrency', type=int, default=64)
+    args = parser.parse_args(argv)
+    if args.launch and args.collect or args.pull and not args.collect:
+        parser.error('--launch and --collect are exclusive; --pull requires --collect')
+    if args.stage in ('build', 'validate') and (args.collect or args.launch):
+        parser.error('build/validate are local stages without launch/collect')
+    paths = sorted((args.artifacts / 'inventory').glob('*.json'))
+    inventories = {}
+    wanted = None if args.shops == 'all' else set(args.shops.split(','))
+    for path in paths:
+        if path.stem == 'verification' or wanted is not None and path.stem not in wanted:
+            continue
+        inventory = load_inventory(path)
+        inventories[inventory['shop']] = inventory
+    if not inventories or wanted is not None and wanted != set(inventories):
+        parser.error('No inventories or missing requested shops')
+    profiles_dir = args.artifacts / 'profiles'
+    profiles = {shop: load_profile(profiles_dir / f'{shop}.json') if (profiles_dir / f'{shop}.json').exists() else Profile(shop=shop)
+                for shop in inventories}
+    directory = args.artifacts / 'profiler' / args.stage
+    requests_path, responses_path = directory / 'requests.jsonl', directory / 'responses.jsonl'
+    if args.collect:
+        if args.pull:
+            job = json.loads(responses_path.with_suffix('.job.json').read_text())
+            batch.collect(job['remote_out'], responses_path)
+        updated = collect_stage(requests_path, responses_path, profiles, inventories)
+        for shop, profile in updated.items():
+            save_profile(profile, profiles_dir / f'{shop}.json')
+        if args.stage == 'repair':
+            failed = False
+            for shop, profile in updated.items():
+                tables, diagnostics = build_shop(profile, shop_folder(args.data_root, inventories[shop]), args.artifacts / 'canon' / shop)
+                save_profile(profile, profiles_dir / f'{shop}.json')
+                report = validate(profile, tables, diagnostics)
+                write_report(report, profiles_dir / f'{shop}.report.md')
+                failed |= not report['passed']
+            if failed:
+                raise SystemExit('Validation still fails after the single repair round; inspect reports.')
+        print(f'Collected {args.stage}: {len(inventories)} shops')
+    elif args.stage in ('build', 'validate'):
+        failed = False
+        for shop, profile in profiles.items():
+            destination = args.artifacts / 'canon' / shop
+            if args.stage == 'build':
+                tables, diagnostics = build_shop(profile, shop_folder(args.data_root, inventories[shop]), destination)
+                save_profile(profile, profiles_dir / f'{shop}.json')
+            else:
+                tables, diagnostics = load_tables(destination)
+            report = validate(profile, tables, diagnostics)
+            write_report(report, profiles_dir / f'{shop}.report.md')
+            print(f'{shop}: passed={report["passed"]}, tables={len(tables)}, duplicates={report["duplicate_lines_removed"]}')
+            failed |= not report['passed']
+        if failed:
+            raise SystemExit('Validation failures recorded; prepare stage repair.')
+    else:
+        frames = {shop: read_shop(shop_folder(args.data_root, inventory)) for shop, inventory in inventories.items()} if args.stage in ('B', 'C') else None
+        reports = None
+        if args.stage == 'repair':
+            reports = {shop: json.loads((profiles_dir / f'{shop}.report.json').read_text()) for shop in inventories}
+        prepare_stage(args.stage, inventories, profiles, directory, frames=frames, reports=reports)
+        if args.launch:
+            if not requests_path.read_text().strip():
+                print('No failing shops; no repair batch needed.')
+                return
+            print(json.dumps(batch.run_cloud_batch(requests_path, responses_path,
+                             f'{args.remote_dir}/{args.stage}', args.concurrency), indent=2))
+        else:
+            print(f'Prepared {requests_path}; upload directory: {directory / "batch"}')
+
+
+if __name__ == '__main__':
+    main()
