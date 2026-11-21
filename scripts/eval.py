@@ -30,18 +30,19 @@ def print_table(title, rows):
         print(f'| {group} | {n} | {counts["correct"]} | {counts["wrong"]} | {counts["abstain"]} | {pa:.6f} |')
 
 
-def evaluate(pred_path, split):
+def evaluate(pred_path, split, data_root=DATA_ROOT, destination=None):
     started = perf_counter()
     source_split = 'train' if split == 'train' else 'public_test'
-    reference_path = DATA_ROOT / ('train/answers.jsonl' if split == 'train' else 'submission_gold.jsonl')
+    data_root = Path(data_root)
+    reference_path = data_root / ('train/answers.jsonl' if split == 'train' else 'submission_gold.jsonl')
     refs = read_jsonl(reference_path)
     predictions = read_jsonl(pred_path)
-    questions = read_jsonl(DATA_ROOT / source_split / 'questions.jsonl')
+    questions = read_jsonl(data_root / source_split / 'questions.jsonl')
     if set(refs) != set(questions):
         raise ValueError('Reference and question IDs do not match')
     metrics = evaluate_dataset(predictions, str(reference_path))
     by_business = defaultdict(lambda: dict(total=0, correct=0, wrong=0, abstain=0))
-    errors = []
+    errors, scores = [], []
     for qid, ref in refs.items():
         pred = predictions.get(qid)
         score = score_single_prediction(pred, ref)
@@ -49,19 +50,24 @@ def evaluate(pred_path, split):
         counts = by_business[q['business_id']]
         counts['total'] += 1
         counts[{1: 'correct', -1: 'wrong', 0: 'abstain'}[score]] += 1
+        scores.append({'id': qid, 'split': split, 'business_id': q['business_id'],
+                       'answer_type': ref['type'], 'score': score})
         if score == -1:
             errors.append({'id': qid, 'business_id': q['business_id'], 'question': q['question'],
                            'as_of_date': q.get('as_of_date'), 'pred': pred, 'ref': ref})
-    destination = ROOT / 'artifacts/eval'
+    destination = Path(destination) if destination else ROOT / 'artifacts/eval'
     destination.mkdir(parents=True, exist_ok=True)
     error_path = destination / f'{Path(pred_path).stem}_errors.jsonl'
     error_path.write_text(''.join(json.dumps(e, ensure_ascii=False) + '\n' for e in errors), encoding='utf-8')
+    score_path = destination / f'{Path(pred_path).stem}_scores.jsonl'
+    score_path.write_text(''.join(json.dumps(s, ensure_ascii=False) + '\n' for s in scores), encoding='utf-8')
     print(f'PA = {metrics["penalized_accuracy"]}')
     print(f'N = {metrics["total_questions"]}; correct = {metrics["correct"]}; '
           f'wrong = {metrics["wrong"]}; abstain = {metrics["abstain"]}')
     print_table('Per type', metrics['per_type_stats'])
     print_table('Per business', by_business)
-    print(f'\nErrors: {error_path.relative_to(ROOT)} ({len(errors)} wrong items)')
+    print(f'\nErrors: {error_path} ({len(errors)} wrong items)')
+    print(f'Scores: {score_path}')
     extra = len(set(predictions) - set(refs))
     if extra:
         print(f'Ignored predictions with unknown IDs: {extra}')
@@ -73,8 +79,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--pred', required=True, type=Path)
     parser.add_argument('--split', required=True, choices=('train', 'public'))
+    parser.add_argument('--data-root', type=Path, default=DATA_ROOT)
+    parser.add_argument('--output-dir', type=Path)
     args = parser.parse_args()
-    evaluate(args.pred, args.split)
+    evaluate(args.pred, args.split, args.data_root, args.output_dir)
 
 
 if __name__ == '__main__':

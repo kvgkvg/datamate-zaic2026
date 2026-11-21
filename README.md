@@ -1,7 +1,8 @@
 # DataMate foundation
 
-This repository implements TASK 01: raw ingestion, inventories, local scoring,
-and question analysis. It has no solver, LLM calls, or business-specific mappings.
+This repository implements TASK 01 (raw ingestion, inventories, scoring and
+question analysis) and TASK 02 (a Program-of-Thought baseline over raw data).
+The baseline generates code in the cloud and executes it locally, with no business-specific mappings.
 All input data stays read-only in the parent directory. All generated files go
 under this repository's ignored `artifacts/` directory.
 
@@ -13,6 +14,11 @@ under this repository's ignored `artifacts/` directory.
 - `scripts/question_stats.py`: regex intent analysis; analysis only.
 - `scripts/common.py`: paths, duplicate-safe JSONL loading, shop discovery.
 - `tests/test_foundation.py`: synthetic reader/profile checks and evaluation wiring.
+- `llm/batch.py`, `llm/remote_runner.py`: compact prompt upload, detached generation,
+  resumable async requests, and explicit collection.
+- `baseline/pot.py`, `baseline/_worker.py`: prompts, cached raw frames, subprocess execution.
+- `scripts/analyze_run.py`: join execution traces, eval diagnostics, and question clusters.
+- `tests/test_pot.py`: five-question fake-LLM integration and offline failure-path checks.
 - `docs/TASK_01_foundation.md`: original specification.
 - `artifacts/inventory/<shop>.json`, `SUMMARY.md`, `verification.json`: generated inventories.
 - `artifacts/eval/<prediction-stem>_errors.jsonl`: wrong predictions with question,
@@ -147,3 +153,123 @@ explicit needs-review cluster, and are not solver predictions.
 
 Git ignores the venv, artifacts, output JSONL, tabular data copies, package caches,
 and common secret/credential files. This repository has no configured remote.
+
+## TASK 02: PoT baseline
+
+Planning estimates: implementation + offline verification 45–75 minutes; cloud
+code generation for 4,000 prompts 1–3 hours; local serial execution 15–45 minutes
+when solves normally take less than a second beyond interpreter/pandas startup.
+Cloud time assumes shared-prefix caching is active and roughly 250–800 aggregate
+output tokens/s including scheduling/prefill overhead (2.4 million output tokens).
+These are estimates, not cloud measurements. Shared-prefix cache settings, KV
+capacity, long outputs and retries can change generation time substantially.
+Each local call has a 60-second deadline; pathological calls extend local time.
+
+The commands below run **from this repository on the local machine**. Only the
+runner and the two files in `batch/` are uploaded. The marimo kernel invokes the
+runner against its own `http://localhost:8000/v1`, model `qwen3-14b`. Supply
+`MARIMO_TOKEN` in the Claude session's environment; set `MARIMO_URL` if the kernel
+URL differs from the existing cloud helper default. No installation or network
+access is needed to prepare prompts or run offline tests. In the cloud, at least
+one of `openai`, `aiohttp`, or `httpx` must already be installed; the runner tries
+them in that order.
+
+Prepare and push the standalone runner and prompt bundle:
+
+```bash
+cd /home/kvgkvg/Documents/ZAIC/datamate
+.venv/bin/python -m baseline.pot prepare
+.venv/bin/python -m llm.batch push artifacts/runs/pot_baseline/batch --remote-dir /marimo/work/pot_baseline
+```
+
+Preparation reads the matching split's rulebook explicitly. It uses existing
+inventories, generating a missing inventory from raw data if needed. It writes
+`requests.jsonl`, `contexts.jsonl`, and an upload-only `batch/` directory under
+`artifacts/runs/pot_baseline/`. All source names and row counts are retained.
+Repeated monthly sheets share a schema layout and pooled representative examples
+(3–5 values per column, or all when fewer exist); low-cardinality columns also
+get top-value counts. The full shop README plus schema is capped at 18,000 UTF-8
+bytes, a conservative estimate of roughly 6k tokens, excluding the system rulebook.
+Long sample values may be abbreviated; full cell strings remain available locally.
+Requests use temperature 0, max_tokens 2048, n=1 and disable Qwen thinking with
+`extra.chat_template_kwargs.enable_thinking=false`.
+
+Launch detached; this returns after printing the remote process ID:
+
+```bash
+.venv/bin/python -m llm.batch launch /marimo/work/pot_baseline/batch /marimo/work/pot_baseline/responses.jsonl --concurrency 64
+```
+
+There is no polling loop. To inspect status once when desired:
+
+```bash
+.venv/bin/python scripts/cloud.py sh 'tail -n 1 /marimo/work/pot_baseline/progress.log'
+```
+
+Progress is logged every 30 seconds plus startup/completion, with `total`,
+`resumed`, `completed`, `failed`, `remaining`, `elapsed_s`, `eta_s`, and `finished`.
+After `finished` is true and `failed` is zero, collect results and progress:
+
+```bash
+.venv/bin/python -m llm.batch collect /marimo/work/pot_baseline/responses.jsonl artifacts/runs/pot_baseline/responses.jsonl
+.venv/bin/python -m llm.batch collect /marimo/work/pot_baseline/progress.log artifacts/runs/pot_baseline/progress.log
+```
+
+If generation ends with failures, inspect `runner.log` and
+`responses_errors.jsonl` in the same remote directory. Relaunch the **same launch
+command after the earlier process has stopped** to retry only incomplete IDs;
+valid IDs in responses.jsonl are skipped. A partial final JSONL record left by an
+interruption is removed on resume; interior corruption is rejected. Collect
+only after generation has stopped to avoid downloading a partial JSONL line.
+
+Execute all collected functions against local data, evaluate each split, and
+produce the run report:
+
+```bash
+.venv/bin/python -m baseline.pot execute --responses artifacts/runs/pot_baseline/responses.jsonl
+.venv/bin/python scripts/eval.py --pred artifacts/runs/pot_baseline/train_pred.jsonl --split train
+.venv/bin/python scripts/eval.py --pred artifacts/runs/pot_baseline/public_pred.jsonl --split public
+.venv/bin/python scripts/analyze_run.py artifacts/runs/pot_baseline
+```
+
+Each solve gets its own process and a fresh copy of frames from a per-shop pickle
+under `artifacts/cache/`. Cache keys cover source paths, sizes, modification times
+and raw-reader code. Standard output and standard error are captured separately
+from return values. A timeout kills the process group. Missing generations,
+extraction failures, exceptions, timeouts, raw-data failures and invalid formats
+produce `type=abstain` predictions and distinct trace categories. Valid model
+`unanswerable` returns remain predictions and are scored normally.
+
+The executor writes `train_pred.jsonl`, `public_pred.jsonl`, and `trace.jsonl` in
+the run directory. Traces include code, completion, usage, captured stdout/stderr
+(last 20,000 characters each), raw answer, error category, exception type and
+traceback. The evaluator additionally writes `*_scores.jsonl` (one score and
+reference answer type per question) next to its existing `*_errors.jsonl` files.
+Only the evaluator reads references. Analysis joins those outputs with traces
+and question clusters, prints PA/correct/wrong/abstain per cluster, answer type,
+shop, split and error category, and writes `report.md` in the run directory.
+
+For isolated datasets or runs, use `--data-root`, `--run-dir`, `--inventory-dir`,
+and `--cache-dir` on the PoT CLI; the evaluator accepts `--data-root` and
+`--output-dir`, and analysis accepts `--data-root` and `--eval-dir`. The evaluator
+and analysis defaults preserve the TASK 01 `artifacts/eval/` location.
+`--split train` or `--split public` limits preparation/execution to one split.
+
+The equivalent Python orchestration API is
+`llm.batch.run_cloud_batch(requests_jsonl, out_jsonl)`: prepare, push, launch,
+and return the job paths immediately. `llm.batch.collect(remote_path, local_path)`
+performs a separate chunked base64 download (5 MiB per raw chunk, atomic local
+replacement). Local outputs and raw data are never uploaded by that API.
+
+Offline verification (synthetic data and canned code; no LLM endpoint):
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+The five-question integration checks prompt preparation for both split rulebooks,
+generation/resume, local string-frame computation, official evaluation, and the
+analysis report. The canned run intentionally yields three correct, one wrong,
+and one abstention (combined PA 0.4); additional tests cover all three client
+transports, retries/concurrency, progress, partial-write repair, chunked downloads,
+cache reuse/invalidation, exceptions, invalid formats, and timeout termination.
