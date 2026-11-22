@@ -90,6 +90,36 @@ def artifacts():
             cloud.push(str(here / sub), f"{W}/zaic/datamate/artifacts")
 
 
+BUILD_ALL = f"""#!/bin/bash
+cd {W}/zaic/datamate
+rm -rf artifacts/buildlogs; mkdir -p artifacts/buildlogs
+ls artifacts/profiles | grep -E '^(biz|dev)_[0-9]+\\.json$' | sed 's/.json//' > {W}/shops.txt
+cat {W}/shops.txt | xargs -P 8 -I{{}} bash -c 'python -m canon.run stage build --shops {{}} > artifacts/buildlogs/{{}}.build.log 2>&1; python -m canon.run stage validate --shops {{}} > artifacts/buildlogs/{{}}.validate.log 2>&1; echo "{{}} $?" >> artifacts/buildlogs/status.txt'
+echo ALL_DONE >> artifacts/buildlogs/status.txt
+"""
+
+
+def profiles():
+    """Push local LLM profiles (small) so the cloud can build canonical tables."""
+    import shutil, tempfile
+    here = Path(__file__).resolve().parents[1] / "artifacts"
+    tmp = Path(tempfile.mkdtemp())
+    shutil.copytree(here / "profiles", tmp / "profiles")
+    cloud.push(str(tmp / "profiles"), f"{W}/zaic/datamate/artifacts")
+    if (here / "inventory").exists():
+        shutil.copytree(here / "inventory", tmp / "inventory")
+        cloud.push(str(tmp / "inventory"), f"{W}/zaic/datamate/artifacts")
+
+
+def build():
+    launch("build_all.sh", BUILD_ALL)
+
+
+def full():
+    """New sandbox -> code, vLLM+models (background), data, profiles, canonical build (background)."""
+    setup(); data(); profiles(); build()
+
+
 def status():
     cloud.sh(f"tail -n 2 {W}/setup_pip.log; ls {W}/models; tail -c 300 {W}/dl.log; "
              f"curl -s localhost:8000/v1/models | head -c 80; echo; ls {W}/zaic; free -g | head -2; "
@@ -97,4 +127,4 @@ def status():
 
 
 if __name__ == "__main__":
-    {"setup": setup, "data": data, "artifacts": artifacts, "status": status}[sys.argv[1]]()
+    {"setup": setup, "data": data, "artifacts": artifacts, "profiles": profiles, "build": build, "full": full, "status": status}[sys.argv[1]]()
