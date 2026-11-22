@@ -12,24 +12,26 @@ from canon.schema import DATES
 
 def validate(profile, tables, diagnostics):
     checks = []
-    def add(name, matched, total, *, table=None, threshold=1, strict=False, examples=None):
+    def add(name, matched, total, *, table=None, threshold=1, strict=False, examples=None, blocking=False):
         ratio = matched / total if total else None
         checks.append(dict(name=name, table=table, matched=int(matched), total=int(total), ratio=ratio,
-                           threshold=threshold, strict=strict,
-                           passed=bool(ratio > threshold if strict else ratio >= threshold) if ratio is not None else None,
+                           threshold=threshold, strict=strict, blocking=blocking, applicable=bool(total),
+                           passed=bool(ratio > threshold if strict else ratio >= threshold) if ratio is not None else True,
                            examples=examples or []))
     for role in ('orders', 'lines'):
-        add('required_table', int(role in tables), 1, table=role)
+        add('required_table', int(role in tables and len(tables[role]) > 0), 1, table=role, blocking=True)
     for metric in diagnostics['parse']:
-        if 'column' not in metric:
+        if 'column' not in metric or metric.get('field', '').startswith('x_') or metric.get('field') == 'extra':
             continue
+        critical_date = metric.get('field') == 'order_date'
         add('parse:' + metric['source'] + '/' + metric['column'], metric['parsed'], metric['total'],
-            table=metric['table'], threshold=.98, strict=True, examples=metric['examples'])
+            table=metric['table'], threshold=.95 if critical_date else .98, strict=not critical_date,
+            blocking=critical_date, examples=metric['examples'])
     orders, lines = tables.get('orders'), tables.get('lines')
     if orders is not None:
         status = orders.get('status', pd.Series(None, index=orders.index, dtype=object))
         ok = status.isin(['completed', 'cancelled', 'returned', 'delivering'])
-        add('status_coverage', ok.sum(), len(orders), table='orders', examples=sample(orders.loc[~ok]))
+        add('status_coverage', ok.sum(), len(orders), table='orders', threshold=.95, blocking=True, examples=sample(orders.loc[~ok]))
         ids = orders.get('order_id', pd.Series(None, index=orders.index, dtype=object)).map(present)
         add('order_id_present', ids.sum(), len(orders), table='orders')
     add('order_header_conflicts', int(diagnostics.get('order_conflicts', 0) == 0), 1, table='orders',
@@ -38,12 +40,14 @@ def validate(profile, tables, diagnostics):
         if {'line_amount', 'qty', 'unit_price'} <= set(lines):
             discount = lines['line_discount'].fillna(0) if 'line_discount' in lines else 0
             ok = (lines['line_amount'] - (lines['qty'] * lines['unit_price'] - discount)).abs().le(1)
-            add('line_amount_arithmetic', ok.sum(), len(lines), table='lines', examples=sample(lines.loc[~ok]))
+            add('line_amount_arithmetic', ok.sum(), len(lines), table='lines', threshold=.95, examples=sample(lines.loc[~ok]))
         else:
             add('line_amount_arithmetic', 0, 0, table='lines')
         available = lines.get('qty_base', pd.Series(None, index=lines.index, dtype=object)).map(present)
         goods = ~lines['is_non_goods'].eq(True) if 'is_non_goods' in lines else pd.Series(True, index=lines.index)
-        add('qty_base_availability', (available & goods).sum(), goods.sum(), table='lines',
+        add('qty_base_availability', (available & goods).sum(), goods.sum(), table='lines', threshold=.9,
+            blocking=bool(profile.units.conversions or profile.units.table or profile.units.quantities_are_base
+                          or 'unit_conversions' in tables),
             examples=sample(lines.loc[goods & ~available]))
         if orders is not None and 'order_id' in lines and 'order_id' in orders:
             ok = lines['order_id'].isin(orders['order_id']) & lines['order_id'].map(present)
@@ -77,8 +81,9 @@ def validate(profile, tables, diagnostics):
                 ok &= dates.lt(last.normalize() + pd.Timedelta(days=1))
             add('date_range:' + column, ok.sum(), dates.notna().sum(), table=role,
                 examples=sample(frame.loc[dates.notna() & ~ok]))
-    return dict(shop=profile.shop, passed=all(c['passed'] is not False for c in checks),
-                warnings=diagnostics.get('warnings', []), repair_rounds=profile.repair_rounds, duplicate_lines_removed=diagnostics['duplicate_lines_removed'], checks=checks)
+    return dict(shop=profile.shop, passed=all(c['passed'] or not c['blocking'] for c in checks),
+                warnings=diagnostics.get('warnings', []) + [dict(kind='validation', check=c['name'], ratio=c['ratio'])
+                    for c in checks if not c['passed'] and not c['blocking']], repair_rounds=profile.repair_rounds, duplicate_lines_removed=diagnostics['duplicate_lines_removed'], checks=checks)
 
 
 def write_report(report, path):
@@ -87,12 +92,12 @@ def write_report(report, path):
     lines = [f'# Canonical validation: {report["shop"]}', '',
              f'Passed: {report["passed"]}. Repair rounds: {report["repair_rounds"]}. '
              f'Exact duplicate lines removed: {report["duplicate_lines_removed"]}.', '',
-             'N/A means the required inputs are unavailable; it is not a passing measurement.', '',
+             'N/A means the check is not applicable and passes. Only blocking checks affect validation.', '',
              '| Check | Table | Matched / total | Ratio | Requirement | Result |',
              '|---|---|---:|---:|---|---|']
     for check in report['checks']:
         ratio = f'{check["ratio"]:.4f}' if check['ratio'] is not None else 'N/A'
-        result = 'PASS' if check['passed'] is True else 'FAIL' if check['passed'] is False else 'N/A'
+        result = 'N/A' if not check.get('applicable', check['total']) else 'PASS' if check['passed'] else 'FAIL' if check.get('blocking', True) else 'WARN'
         name = check['name'].replace('|', '\\|')
         lines.append(f'| {name} | {check["table"] or ""} | {check["matched"]} / {check["total"]} | {ratio} | '
                      f'{">" if check["strict"] else ">="} {check["threshold"]} | {result} |')

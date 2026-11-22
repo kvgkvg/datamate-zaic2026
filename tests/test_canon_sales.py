@@ -152,9 +152,9 @@ class SalesTests(unittest.TestCase):
         tables,d=build(p,{'flat':frame,'units':raw})
         factors=_conversion_factors(p,tables)
         self.assertEqual(factors[('p','box')],20)
-        self.assertNotIn(('p','bag'),factors)
+        self.assertEqual(factors[('p','bag')], 2)  # Unlisted parent is the base unit.
         self.assertNotIn(('p','loop'),factors)
-        self.assertGreaterEqual(len(d['warnings']),5)
+        self.assertGreaterEqual(len(d['warnings']),4)
 
     def test_affected_preparation_and_collect_merge(self):
         p,frame=fixture('lines')

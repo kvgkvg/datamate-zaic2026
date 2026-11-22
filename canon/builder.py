@@ -94,6 +94,11 @@ def parse_date(value, hint=None, year=None):
     try:
         if re.fullmatch(r'\d{5}(?:\.\d+)?', text):
             return pd.Timestamp(datetime(1899, 12, 30) + timedelta(days=float(text)))
+        if hint and hint.date_format:
+            try:
+                return pd.Timestamp(datetime.strptime(text, hint.date_format))
+            except ValueError:
+                pass  # Also accept the normalized Vietnamese representation below.
         text = re.sub(r'(\d+)\s+thg\s+(\d+)\s+(\d{4})', r'\1/\2/\3', text, flags=re.I)
         if hint and hint.date_format:
             return pd.Timestamp(datetime.strptime(text, hint.date_format))
@@ -173,9 +178,14 @@ def _mapped(profile, table, frames, metrics):
             if hint.field == 'extra':
                 descriptions[target] = hint.description
             values = frame[column].map(lambda v: str(v).strip() if present(v) else None)
-            if rule and target in rule.value_maps:
+            if rule:
+                # Stage B may promote an extra without rerunning Stage C. Resolve
+                # by the identity of this source column before its current target.
                 lookup = {}
-                for raw, mapped in rule.value_maps[target].items():
+                value_map = dict(rule.value_maps.get(extensions[column], {}))
+                value_map.update(rule.value_maps.get(column, {}))
+                value_map.update(rule.value_maps.get(target, {}))
+                for raw, mapped in value_map.items():
                     key = raw.strip()
                     if key in lookup and lookup[key] != mapped:
                         raise ValueError(f'Conflicting value mappings after whitespace normalization: {target}')
@@ -213,10 +223,21 @@ def _mapped(profile, table, frames, metrics):
                     parsed = values.map(aliases)
             nonempty = values.map(present)
             success = parsed.map(present)
-            metrics.append(dict(table=table.name, source=source.name, column=column, field=target,
+            if hint.field == 'extra' and hint.semantic == 'status' and 'status' not in targets:
+                out['status'] = parsed
+            if hint.field != 'extra':
+                metrics.append(dict(table=table.name, source=source.name, column=column, field=target,
                                 total=int(nonempty.sum()), parsed=int((nonempty & success).sum()),
                                 examples=frame.loc[nonempty & ~success, column].head(5).tolist()))
             out[target] = parsed
+        if table.role in ('sales', 'lines', 'orders') and 'order_id' not in out:
+            # Source plus physical row position survives concat and deduplication.
+            # A mapped ordinal/ticket can explicitly group repeated rows.
+            ordinal = next((c for c, h in mapping.columns[source.name].items()
+                            if h.field == 'line_no' and c in frame), None)
+            groups = frame[ordinal] if ordinal else [None] * len(out)
+            out['order_id'] = [source.name + '::' + ('ticket:' + str(v).strip() if present(v) else 'row:' + str(i))
+                               for i, v in enumerate(groups, start=(source.header_row or 1) + 1)]
         fill_down = list(rule.fill_down) if rule else []
         if table.role in ('sales', 'lines') and 'order_id' in out and 'order_id' not in fill_down:
             fill_down.append('order_id')
@@ -237,8 +258,33 @@ def _mapped(profile, table, frames, metrics):
     return pd.concat(parts, ignore_index=True, sort=False)
 
 
+def _statuses(frame, rules):
+    """Apply note tokens before the no-status-column default (rulebook section 8)."""
+    statuses = {'completed', 'cancelled', 'returned', 'delivering'}
+    if 'status' not in frame:
+        frame['status'] = None
+        default = rules.default_status if rules and rules.default_status else 'completed'
+    else:
+        default = rules.default_status if rules else None
+    note_field = rules.return_note_field if rules else 'note'
+    if note_field in frame:
+        tokens = {'hủy': 'cancelled', 'huỷ': 'cancelled', 'trả hàng': 'returned',
+                  'hoàn hàng': 'returned', 'đang giao': 'delivering', 'hoàn thành': 'completed'}
+        if rules:
+            tokens.update({t: 'returned' for t in rules.return_note_tokens})
+            for key in (note_field, 'return_note_tokens'):
+                tokens.update({k: v for k, v in rules.value_maps.get(key, {}).items() if v in statuses})
+        def detect(value):
+            text = _key(value) or ''
+            return text if text in statuses else next((status for token, status in tokens.items() if _key(token) in text), None)
+        detected = frame[note_field].map(detect)
+        frame['status'] = frame['status'].where(frame['status'].map(present), detected)
+    if default:
+        frame['status'] = frame['status'].where(frame['status'].map(present), default)
+
+
 def _key(value):
-    return str(value).strip().casefold() if present(value) else None
+    return re.sub(r'\s+', ' ', unicodedata.normalize('NFC', str(value)).strip().casefold()) if present(value) else None
 
 
 def _enrich(tables, role, master_role, foreign_id, foreign_name, master_id, master_name, fields):
@@ -277,13 +323,24 @@ def _conversion_factors(profile, tables, warnings=None):
     warnings = warnings if warnings is not None else []
     records = [(0, c.model_dump()) for c in profile.units.conversions]
     table_name = profile.units.table
-    if table_name:
-        logical = next((t for t in profile.tables if t.name == table_name), None)
-        key = logical.role if logical and logical.role in TABLES else 'other:' + table_name
-        if key not in tables:
+    if table_name or 'unit_conversions' in tables:
+        logical = next((t for t in profile.tables if t.name == table_name or any(s.name == table_name or s.name.split('::')[0] == table_name for s in t.sources)), None)
+        key = logical.role if logical and logical.role in TABLES else 'unit_conversions' if 'unit_conversions' in tables else 'other:' + table_name
+        if logical and logical.role != 'unit_conversions':
+            # A Stage C table reference may point to sales; these are not conversions.
+            pass
+        elif key not in tables:
             warnings.append(dict(kind='unit_conversion', message=f'Missing unit conversion table {table_name}'))
         else:
-            records += [(1, r) for r in tables[key].to_dict('records')]
+            rows = tables[key].to_dict('records')
+            for i, row in enumerate(rows):
+                # In chained layouts without an explicit parent column, the
+                # multiplier refers to the next row for the same product.
+                if profile.units.chained and 'parent_unit' not in tables[key]:
+                    following = next((r for r in rows[i + 1:] if _key(r.get('product')) == _key(row.get('product'))), None)
+                    if following:
+                        row['parent_unit'] = following.get('unit')
+            records += [(1, r) for r in rows]
     candidates = {}
     for priority, r in records:
         key = (_key(r.get('product')), _key(r.get('unit')))
@@ -310,9 +367,8 @@ def _conversion_factors(profile, tables, warnings=None):
         factor, parent = definitions[key]
         if parent:
             parent_key = (key[0], parent)
-            if parent_key not in definitions:
-                raise ValueError(f'Missing parent unit: {parent_key}')
-            factor *= resolve(parent_key, trail | {key})
+            # The final base unit is often omitted from the conversion table.
+            factor *= resolve(parent_key, trail | {key}) if parent_key in definitions else 1
         factors[key] = factor
         return factor
     for key in definitions:
@@ -364,13 +420,12 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame]):
                     frame = frame.loc[~missing].copy()
             rules = profile.rules.get(table.name)
             if table.role in ('sales', 'lines', 'orders') and rules:
-                if rules.default_status:
-                    if 'status' not in frame:
-                        frame['status'] = None
-                    frame['status'] = frame['status'].fillna(rules.default_status)
+                _statuses(frame, rules)
                 if rules.walkin_field and rules.walkin_field in frame:
                     tokens = {_key(t) for t in rules.walkin_tokens}
                     frame['is_walkin'] = frame[rules.walkin_field].map(lambda v: _key(v) in tokens)
+            if table.role in ('sales', 'lines', 'orders') and not rules:
+                _statuses(frame, None)
             logical_frames[table.name] = frame
             role = 'lines' if table.role == 'sales' else table.role if table.role in TABLES else 'other:' + table.name
             tables[role] = pd.concat([tables[role], frame], ignore_index=True) if role in tables else frame
@@ -378,6 +433,11 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame]):
             warnings.append(dict(table=table.name, kind='skipped_table', message=f'{type(exc).__name__}: {exc}'))
     if not any(role in tables and len(tables[role]) for role in ('orders', 'lines')):
         raise ValueError('No sales data at all: ' + json.dumps(warnings, default=json_default))
+    if 'orders' in tables and not any(t.role in ('sales', 'lines') for t in profile.tables):
+        # An order-only ledger records one service/ticket per row. Preserve that
+        # granularity as non-goods lines, including the original work descriptions.
+        tables['lines'] = tables['orders'].copy()
+        tables['lines']['is_non_goods'] = True
     duplicates = 0
     if 'lines' in tables:
         lines = tables['lines']
@@ -404,6 +464,16 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame]):
     _enrich(tables, 'orders', 'customers', 'customer_id', 'customer_name', 'customer_id', 'name',
             dict(customer_id='customer_id', customer_name='name', customer_phone='phone', customer_group='group'))
     factors = _conversion_factors(profile, tables, warnings)
+    conversion_records = [c.model_dump() for c in profile.units.conversions]
+    conversion_records += tables.get('unit_conversions', pd.DataFrame()).to_dict('records')
+    if profile.units.conversions:
+        existing = tables.get('unit_conversions', pd.DataFrame())
+        keys = {(_key(r.get('product')), _key(r.get('unit'))) for r in existing.to_dict('records')}
+        additions = [c.model_dump() for c in profile.units.conversions
+                     if (_key(c.product), _key(c.unit)) not in keys]
+        if additions:
+            tables['unit_conversions'] = pd.concat([existing, pd.DataFrame(additions)], ignore_index=True)
+    defined_units = {(_key(r.get('product')), _key(r.get('unit'))) for r in conversion_records}
     if 'lines' in tables:
         lines = tables['lines']
         def base_quantity(row):
@@ -423,7 +493,11 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame]):
                     factor = factors.get((_key(product), candidate))
                     if factor is not None:
                         return qty * factor
-            return None
+            # Section 10: units absent from conversion rows are base units.
+            # Failed/cyclic definitions must not silently become factor 1.
+            unresolved = any((_key(product), candidate) in defined_units for product in product_keys
+                             for candidate in [unit, re.split(r'\s+\d', unit)[0] if unit else None])
+            return None if unresolved else qty
         lines['qty_base'] = lines.apply(base_quantity, axis=1) if len(lines) else pd.Series(dtype=float)
         if 'line_no' not in lines:
             lines['line_no'] = lines.groupby('order_id', dropna=False).cumcount() + 1

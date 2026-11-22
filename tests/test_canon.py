@@ -549,7 +549,8 @@ class CanonTests(unittest.TestCase):
         tables, diagnostics = build(profile, frames)
         report = validate(profile, tables, diagnostics)
         failures = {c['name'] for c in report['checks'] if c['passed'] is False}
-        for name in ['qty_base_availability', 'join:lines->products', 'join:lines->orders',
+        self.assertTrue(next(c for c in report['checks'] if c['name'] == 'qty_base_availability')['passed'])
+        for name in ['join:lines->products', 'join:lines->orders',
                      'date_range:order_date', 'line_amount_arithmetic', 'goods_total_vs_lines', 'parse:items_2.csv/Amount']:
             self.assertIn(name, failures)
         self.assertTrue(next(c for c in report['checks'] if c['name'] == 'join:lines->products')['examples'])
