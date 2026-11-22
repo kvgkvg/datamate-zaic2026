@@ -58,7 +58,10 @@ env=dict(os.environ,GHT={gh!r},GIT_TERMINAL_PROMPT='0')
 open('/tmp/ap.sh','w').write('#!/bin/sh\\ncase "$1" in Username*) echo x-access-token;; *) echo "$GHT";; esac\\n')
 os.chmod('/tmp/ap.sh',0o700); env['GIT_ASKPASS']='/tmp/ap.sh'
 d={W + '/zaic/datamate'!r}
-cmd=['git','-C',d,'pull','-q'] if os.path.isdir(d+'/.git') else ['git','clone','-q',{REPO!r},d]
+if os.path.isdir(d+'/.git'): cmd=['git','-C',d,'pull','-q']
+elif os.path.isdir(d) and os.listdir(d):  # non-empty dir without .git: adopt it as a checkout
+    cmd=['bash','-c',f"rm -rf /tmp/dmclone && git clone -q {REPO} /tmp/dmclone && mv /tmp/dmclone/.git {{d}}/ && git -C {{d}} reset -q --hard origin/main"]
+else: cmd=['git','clone','-q',{REPO!r},d]
 r=subprocess.run(cmd,env=env,capture_output=True,text=True); os.remove('/tmp/ap.sh')
 print('git', r.returncode, r.stderr[-300:])""")
     launch("setup.sh", SETUP)
