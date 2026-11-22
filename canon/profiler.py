@@ -9,7 +9,7 @@ import hashlib
 import unicodedata
 
 from canon.builder import extra_names
-from canon.profile import DateRange, Mapping, Profile, Repair, Roles, Units, Values
+from canon.profile import DateRange, Mapping, Profile, Repair, Roles, Rules, Units, Values
 from canon.schema import TABLES
 from llm.batch import prepare, write_jsonl
 from scripts.common import read_jsonl
@@ -46,11 +46,11 @@ def requests_for(shop, kind, key, context):
     schema_text = json.dumps(schema, ensure_ascii=False)
     prefix = [dict(role='system', content=SYSTEM),
               dict(role='user', content=json.dumps(context, ensure_ascii=False, default=str))]
-    for variant, n, temperature in [('sample', 3, .6), ('greedy', 1, 0)]:
+    for variant, n in [('sample', 3), ('reference', 1)]:
         yield dict(id=json.dumps([shop, kind, key, variant], ensure_ascii=False, separators=(',', ':')),
                    messages=prefix + [dict(role='user', content=TASKS[kind] + '\nJSON schema: ' + schema_text)],
-                   temperature=temperature, max_tokens=8192, n=n,
-                   extra=dict(chat_template_kwargs=dict(enable_thinking=True),
+                   temperature=.6, max_tokens=8192, n=n,
+                   extra=dict(top_p=.95, top_k=20, chat_template_kwargs=dict(enable_thinking=True),
                               structured_outputs=dict(json=schema)))
 
 
@@ -93,6 +93,63 @@ def _mapping_sample(sample, request, source_name):
     if any(columns != aligned[0] for columns in aligned[1:]):
         raise ValueError('B has conflicting member mappings')
     return dict(columns={source_name: aligned[0]})
+
+
+def _rules_sample(sample, request, table_name):
+    """Resolve labels and compatible rule slices for the one requested table."""
+    context = json.loads(request['messages'][1]['content'])
+    aliases = {_source_key(name) for name in [table_name, context['table']['name'],
+               *[source['name'] for source in context['table']['sources']],
+               *request.get('source_groups', {})]}
+    returned = sample['rules']
+    candidates = [rules for name, rules in returned.items() if _source_key(name) in aliases]
+    if not candidates and returned:
+        # Some answers split this one table's Rules across invented labels.
+        # Merge compatible non-default slices; never invent missing value maps.
+        defaults = Rules().model_dump()
+        merged = Rules().model_dump()
+        for part in returned.values():
+            for field, value in part.items():
+                if value == defaults[field]:
+                    continue
+                if isinstance(value, dict):
+                    for name, mapping in value.items():
+                        target = merged[field].setdefault(name, {})
+                        if any(k in target and target[k] != v for k, v in mapping.items()):
+                            raise ValueError('C has conflicting rule slices')
+                        target.update(mapping)
+                elif merged[field] == defaults[field] or merged[field] == value:
+                    merged[field] = value
+                else:
+                    raise ValueError('C has conflicting rule slices')
+        candidates = [merged]
+    if not candidates or any(rules != candidates[0] for rules in candidates[1:]):
+        raise ValueError('C has no unambiguous table rules')
+    rules = candidates[0]
+    for field, mapping in rules['value_maps'].items():
+        enum = None
+        if field == 'status' and context['table']['role'] in ('orders', 'lines'):
+            enum = {'completed', 'cancelled', 'returned', 'delivering'}
+        elif field in ('payment_method', 'method'):
+            enum = {'cash', 'transfer', 'ewallet', 'cod', 'debt', 'card', 'other'}
+        elif field in ('is_walkin', 'is_marketplace'):
+            enum = {'true', 'false'}
+        if enum and set(mapping.values()) - enum:
+            raise ValueError('C has invalid enum value mapping')
+    return dict(rules={table_name: rules})
+
+
+def _rules_quality(sample, request, table_name):
+    """Report partial rules without inventing mappings for unknown source values."""
+    context = json.loads(request['messages'][1]['content'])
+    rules = sample['rules'][table_name]
+    confidence = {}
+    for column in context['values']:
+        mapping = rules['value_maps'].get(column['field'], {})
+        values = set(column['values'])
+        confidence['/value_maps/' + column['field'] + '/@coverage'] = (
+            len(values & set(mapping)) / len(values) if values else 1)
+    return confidence
 
 
 def source_groups(sources):
@@ -255,7 +312,7 @@ def _json(text):
 
 
 def majority(samples):
-    """Vote leaves; align table/source objects by identity; ties prefer greedy."""
+    """Vote leaves; align table/source objects by identity; ties prefer the last sample."""
     confidence = {}
     missing = object()
     def encode(value):
@@ -349,12 +406,19 @@ def collect_stage(requests_path, responses_path, profiles, inventories):
     """Vote parseable samples, recording failures without mutating caller profiles."""
     requests = read_jsonl(requests_path)
     responses = read_jsonl(responses_path)
-    if set(responses) != set(requests):
-        raise ValueError(f'Incomplete/unexpected responses: missing={set(requests) - set(responses)}, extra={set(responses) - set(requests)}')
+    extra = set(responses) - set(requests)
+    if extra:
+        raise ValueError(f'Unexpected responses: {extra}')
+    missing = set(requests) - set(responses)
+    if missing:  # failed generations count as unusable samples; voting uses the remaining ones
+        print(f'collect: {len(missing)} request(s) without response, treated as unusable: {sorted(missing)[:5]}')
+        responses = {**responses, **{m: {'choices': []} for m in missing}}
     groups = {}
     for request_id, request in requests.items():
         shop, kind, key, variant = json.loads(request_id)
-        texts = responses[request_id]['choices']
+        texts = responses[request_id].get('choices', [])
+        if not isinstance(texts, list):
+            texts = []
         if len(texts) > request['n']:
             raise ValueError(f'{request_id}: expected at most {request["n"]} choices')
         samples = []
@@ -363,6 +427,8 @@ def collect_stage(requests_path, responses_path, profiles, inventories):
                 sample = MODELS[kind].model_validate(_json(text)).model_dump()
                 if kind == 'B':
                     sample = _mapping_sample(sample, request, key[1])
+                if kind == 'C':
+                    sample = _rules_sample(sample, request, key)
                 if kind == 'A':
                     # Older responses occasionally changed only source-name case.
                     names = list(request.get('source_groups', {})) or [s['name'] for s in inventories[shop]['sources']]
@@ -377,7 +443,7 @@ def collect_stage(requests_path, responses_path, profiles, inventories):
                                     raise ValueError('Unknown source')
                                 source['name'] = matches[0]
                 samples.append(sample)
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, KeyError, AttributeError):
                 continue
         groups.setdefault((shop, kind, json.dumps(key)), {})[variant] = samples
     # Work on copies: failed validation must not mutate caller profiles.
@@ -385,7 +451,8 @@ def collect_stage(requests_path, responses_path, profiles, inventories):
     for (shop, kind, encoded_key), variants in groups.items():
         profile = updated.setdefault(shop, Profile(shop=shop))
         key = json.loads(encoded_key)
-        samples = variants['sample'] + variants['greedy']
+        samples = [sample for variant in ('sample', 'greedy', 'reference')
+                   for sample in variants.get(variant, [])]
         if not samples:
             raise ValueError(f'{shop}/{kind}/{key}: zero samples parse')
         if kind == 'A':
@@ -393,13 +460,26 @@ def collect_stage(requests_path, responses_path, profiles, inventories):
         combined, confidence = majority(samples)
         if kind == 'A':
             _cover_roles(combined, samples, confidence)
-        result = MODELS[kind].model_validate(combined)
+        if kind == 'C':
+            group_request = next(request for request_id, request in requests.items()
+                                 if json.loads(request_id)[:3] == [shop, kind, key])
+            confidence.update(_rules_quality(combined, group_request, key))
+        try:
+            result = MODELS[kind].model_validate(combined)
+        except ValueError:
+            if kind not in ('C', 'D', 'E'):
+                raise
+            # Leaf votes can form an invalid combination (e.g. reversed dates).
+            # Keep the last independently validated answer instead.
+            result = MODELS[kind].model_validate(samples[-1])
+            confidence['/@vote_fallback'] = 1
         profile.confidence.update({f'{kind}/{encoded_key}{field}': ratio for field, ratio in confidence.items()})
         profile.confidence[f'{kind}/{encoded_key}/@unparseable'] = sum(
             requests[request_id]['n'] for request_id in requests
             if json.loads(request_id)[:3] == [shop, kind, key]) - len(samples)
-        original_id = json.dumps([shop, kind, key, 'greedy'], ensure_ascii=False, separators=(',', ':'))
-        group_members = requests[original_id].get('source_groups', {})
+        group_request = next(request for request_id, request in requests.items()
+                             if json.loads(request_id)[:3] == [shop, kind, key])
+        group_members = group_request.get('source_groups', {})
         if kind == 'A':
             for table in result.tables:
                 expanded = {}
@@ -435,21 +515,6 @@ def collect_stage(requests_path, responses_path, profiles, inventories):
                         raise ValueError(f'{shop}/{member}: B must map every source column')
             profile.mappings.setdefault(table_name, Mapping(columns={})).columns.update(expanded)
         elif kind == 'C':
-            if set(result.rules) != {key}:
-                raise ValueError('C must return exactly the requested logical table')
-            original_id = json.dumps([shop, kind, key, 'greedy'], ensure_ascii=False, separators=(',', ':'))
-            context = json.loads(requests[original_id]['messages'][1]['content'])
-            for column in context['values']:
-                mapping = result.rules[key].value_maps.get(column['field'], {})
-                if set(column['values']) - set(mapping):
-                    raise ValueError(f'{shop}/{key}: value map does not cover supplied values for {column["field"]}')
-                enum = None
-                if column['field'] == 'status' or column['semantic'] == 'status':
-                    enum = {'completed', 'cancelled', 'returned', 'delivering'}
-                elif column['field'] in ('payment_method', 'method') or column['semantic'] == 'payment':
-                    enum = {'cash', 'transfer', 'ewallet', 'cod', 'debt', 'card', 'other'}
-                if enum and set(mapping.values()) - enum:
-                    raise ValueError(f'{shop}/{key}: invalid enum value mapping for {column["field"]}')
             profile.rules.update(result.rules)
         elif kind == 'D':
             profile.units = result
@@ -470,5 +535,8 @@ def collect_stage(requests_path, responses_path, profiles, inventories):
         shop_groups = [(kind, key) for owner, kind, key in groups if owner == shop]
         rejected = sum(updated[shop].confidence[f'{kind}/{key}/@unparseable'] for kind, key in shop_groups)
         mapped = sum(len(mapping.columns) for mapping in updated[shop].mappings.values())
-        print(f'{shop}: collected {len(shop_groups)} groups, {mapped} source mappings, {int(rejected)} unusable samples')
+        partial = sum(ratio < 1 for field, ratio in updated[shop].confidence.items()
+                      if field.startswith('C/') and field.endswith('/@coverage'))
+        print(f'{shop}: collected {len(shop_groups)} groups, {mapped} source mappings, '
+              f'{int(rejected)} unusable samples, {partial} partial value maps')
     return updated

@@ -55,7 +55,7 @@ features), `pred_<split>.jsonl` (submission format), and `progress.log` with ETA
 The runner retries failed requests; unresolved generation failures exit nonzero
 and remain retryable. Invalid plans/executor errors abstain; missing capability
 and fully out-of-range periods produce normal unanswerable votes. Ties abstain.
-One greedy and n−1 temperature-0.7 completions are executed independently.
+One reference and n−1 additional completions are executed independently with thinking disabled, temperature 0.7, top_p 0.8, and top_k 20.
 Answer clustering uses evaluator comparisons, preserving accents, list order,
 table column mapping and floating-point tolerance. The voter accepts named
 sources and includes all expected samples in its denominator.

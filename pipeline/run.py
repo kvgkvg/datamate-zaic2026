@@ -145,11 +145,12 @@ async def generate(folder, questions, rulebook, canon_dir, profile_dir, bank, n,
         summaries.append(dict(id=shop_id,summary=summary))
         for q in qq:
             messages = build_messages(q,shop,rulebook,retriever,summary)
-            for mode,count,temp in [('greedy',1,0),('sample',n-1,0.7)]:
+            for mode,count in [('reference',1),('sample',n-1)]:
                 if not count: continue
                 requests.append(dict(id=json.dumps([q['id'],model,mode]), question_id=q['id'], source=model,
-                                     messages=messages, n=count,temperature=temp,max_tokens=max_tokens,
-                                     extra={'structured_outputs':{'json':QuerySpec.model_json_schema()}}))
+                                     messages=messages, n=count,temperature=.7,max_tokens=max_tokens,
+                                     extra={'top_p':.8, 'top_k':20, 'chat_template_kwargs':{'enable_thinking':False},
+                                            'structured_outputs':{'json':QuerySpec.model_json_schema()}}))
         del shop
         progress(folder,'prepare',index+1,len(grouped),started)
     write(Path(folder)/'summaries.jsonl',summaries)
@@ -165,7 +166,7 @@ async def generate(folder, questions, rulebook, canon_dir, profile_dir, bank, n,
         response = response_map.get(request['id'])
         if response is None: continue
         for i,text in enumerate(response['choices']):
-            sample_index = i if request['temperature']==0 else i+1
+            sample_index = i if json.loads(request['id'])[-1] == 'reference' else i+1
             row = dict(id=json.dumps([request['question_id'],model,sample_index]),
                        question_id=request['question_id'],source=model,sample=sample_index,
                        temperature=request['temperature'],content=text)

@@ -63,6 +63,9 @@ class CanonTests(unittest.TestCase):
         async def complete(request):
             shop, kind, key, variant = json.loads(request['id'])
             self.assertEqual(request['max_tokens'], 8192)
+            self.assertEqual(request['temperature'], .6)
+            self.assertEqual(request['extra']['top_p'], .95)
+            self.assertEqual(request['extra']['top_k'], 20)
             self.assertTrue(request['extra']['chat_template_kwargs']['enable_thinking'])
             self.assertIn('json', request['extra']['structured_outputs'])
             self.assertNotIn('guided_json', request['extra'])
@@ -194,14 +197,23 @@ class CanonTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             prepare_stage('repair', {shop: self.inventories[shop]}, {shop: repaired}, self.root / 'again', reports={shop: report})
 
-    def test_missing_outputs_no_partial_mutation_and_greedy_ties(self):
+    def test_missing_outputs_no_partial_mutation_and_reference_ties(self):
         self.cli('A')
         self.run_fake_stage('A')
         path = self.artifacts / 'profiler/A/responses.jsonl'
         path.write_text('\n'.join(path.read_text().splitlines()[:-1]) + '\n')
-        with self.assertRaises(ValueError):
+        self.cli('A', '--collect')
+        profile = load_profile(self.artifacts / 'profiles/fixture_split.json')
+        self.assertEqual(profile.confidence['A/""/@unparseable'], 1)
+        # Removing both requests for one shop leaves zero usable samples.
+        rows = list(read_jsonl(path).values())
+        rows[0]['choices'] = []
+        rows[1]['choices'] = []
+        write_jsonl(path, rows)
+        before = {p.name: p.read_text() for p in (self.artifacts / 'profiles').glob('*.json')}
+        with self.assertRaisesRegex(ValueError, 'zero samples parse'):
             self.cli('A', '--collect')
-        self.assertFalse((self.artifacts / 'profiles').exists())
+        self.assertEqual(before, {p.name: p.read_text() for p in (self.artifacts / 'profiles').glob('*.json')})
         result, confidence = majority([dict(a=1, b=2), dict(a=1, b=3), dict(a=4, b=3), dict(a=4, b=3)])
         self.assertEqual(result, dict(a=4, b=3))
         self.assertEqual(confidence, {'/a': .5, '/b': .75})
@@ -226,18 +238,18 @@ class CanonTests(unittest.TestCase):
         responses = read_jsonl(folder / 'responses.jsonl')
         shop = 'fixture_split'
         sample_id = json.dumps([shop, 'A', '', 'sample'], separators=(',', ':'))
-        greedy_id = json.dumps([shop, 'A', '', 'greedy'], separators=(',', ':'))
+        reference_id = json.dumps([shop, 'A', '', 'reference'], separators=(',', ':'))
         responses[sample_id]['choices'][0] = '<think>cut off'
         responses[sample_id]['choices'][1] = '{"tables":'
-        responses[greedy_id]['choices'] = ['<think>reason</think>Here is the JSON:\n```json\n' + responses[sample_id]['choices'][2] + '\n```']
+        responses[reference_id]['choices'] = ['<think>reason</think>Here is the JSON:\n```json\n' + responses[sample_id]['choices'][2] + '\n```']
         write_jsonl(folder / 'responses.jsonl', responses.values())
         updated = collect_stage(folder / 'requests.jsonl', folder / 'responses.jsonl', self.fixtures, self.inventories)
         self.assertEqual(updated[shop].confidence['A/""/@unparseable'], 2)
         expected = {s['name'] for s in self.inventories[shop]['sources']}
         self.assertEqual({s.name for t in updated[shop].tables for s in t.sources}, expected)
-        responses[greedy_id]['choices'] = ['invalid']
+        responses[reference_id]['choices'] = ['invalid']
         write_jsonl(folder / 'responses.jsonl', responses.values())
-        # A remaining stochastic sample suffices even when greedy cannot parse.
+        # A remaining stochastic sample suffices even when reference cannot parse.
         collect_stage(folder / 'requests.jsonl', folder / 'responses.jsonl', self.fixtures, self.inventories)
         responses[sample_id]['choices'] = ['invalid'] * 3
         write_jsonl(folder / 'responses.jsonl', responses.values())
@@ -245,6 +257,68 @@ class CanonTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'zero samples parse'):
             collect_stage(folder / 'requests.jsonl', folder / 'responses.jsonl', self.fixtures, self.inventories)
         self.assertEqual(before, {k: v.model_dump() for k, v in self.fixtures.items()})
+
+    def test_cde_lenient_labels_partial_rules_bad_and_missing_samples(self):
+        from canon.profiler import requests_for
+        shop, table = 'fixture_split', 'logical_sales'
+        context = dict(table=dict(name=table, role='orders', sources=[dict(name='Đơn Hàng.csv')]),
+                       values=[dict(field='status', semantic='status', values=['done', 'void'])])
+        requests = []
+        for kind in ('C', 'D', 'E'):
+            requests.extend(requests_for(shop, kind, table if kind == 'C' else '', context))
+        # Existing cloud artifacts still use the legacy reference ID.
+        for row in requests:
+            row['id'] = row['id'].replace('reference', 'greedy')
+        folder = self.root / 'lenient-cde'
+        folder.mkdir()
+        write_jsonl(folder / 'requests.jsonl', requests)
+        responses = []
+        for row in requests:
+            kind, variant = json.loads(row['id'])[1::2]
+            if kind == 'C':
+                choices = ([json.dumps(dict(rules={'  DON   HANG.CSV  ': dict(value_maps={'status': {'done': 'completed'}})})),
+                            json.dumps(dict(rules={'model label': dict(fill_down=['order_id'])})),
+                            json.dumps(dict(rules={table: dict(value_maps={'status': {'done': 'invalid'}})}))]
+                           if variant == 'sample' else ['truncated'])
+            elif kind == 'D':
+                if variant == 'greedy':
+                    continue  # Missing generation is counted, not fatal.
+                choices = ['bad', '{"conversions":[{"product":"P"}]}', '{"quantities_are_base":true}']
+            else:
+                choices = (['bad', '{"first":"2026-12-01","last":"2026-01-01"}',
+                            '{"first":"2026-01-01","last":"2026-12-01"}']
+                           if variant == 'sample' else ['bad'])
+            responses.append(dict(id=row['id'], choices=choices))
+        write_jsonl(folder / 'responses.jsonl', responses)
+        from canon.profiler import _rules_sample
+        from canon.profile import Values
+        normalized = _rules_sample(Values.model_validate(dict(rules={
+            '  DON   HANG.CSV  ': dict(fill_down=['order_id']),
+            'unrelated': dict()})).model_dump(), requests[0], table)
+        self.assertEqual(normalized['rules'][table]['fill_down'], ['order_id'])
+        split = _rules_sample(Values.model_validate(dict(rules={
+            'value_maps': dict(value_maps={'status': {'done': 'completed'}}),
+            'fill_down': dict(fill_down=['order_id'])})).model_dump(), requests[0], table)
+        self.assertEqual(split['rules'][table]['value_maps']['status'], {'done': 'completed'})
+        self.assertEqual(split['rules'][table]['fill_down'], ['order_id'])
+        before = self.fixtures[shop].model_dump()
+        updated = collect_stage(folder / 'requests.jsonl', folder / 'responses.jsonl',
+                                {shop: self.fixtures[shop]}, self.inventories)[shop]
+        self.assertEqual(updated.rules[table].fill_down, ['order_id'])
+        self.assertEqual(updated.confidence[f'C/{json.dumps(table)}/@unparseable'], 2)
+        self.assertEqual(updated.confidence[f'C/{json.dumps(table)}/value_maps/status/@coverage'], 0)
+        self.assertEqual(updated.confidence['D/""/@unparseable'], 3)
+        self.assertEqual(updated.confidence['E/""/@unparseable'], 3)
+        self.assertTrue(updated.units.quantities_are_base)
+        self.assertEqual(before, self.fixtures[shop].model_dump())
+        for row in responses:
+            if json.loads(row['id'])[1] == 'C':
+                row['choices'] = ['bad'] * len(row['choices'])
+        write_jsonl(folder / 'responses.jsonl', responses)
+        with self.assertRaisesRegex(ValueError, 'zero samples parse'):
+            collect_stage(folder / 'requests.jsonl', folder / 'responses.jsonl',
+                          {shop: self.fixtures[shop]}, self.inventories)
+        self.assertEqual(before, self.fixtures[shop].model_dump())
 
     def test_b_cli_loads_raw_frames_only_for_header_corrections(self):
         for shop, profile in self.fixtures.items():
@@ -297,7 +371,7 @@ class CanonTests(unittest.TestCase):
         folder = self.root / 'grouped'
         path = prepare_stage('B', {shop: inventory}, {shop: profile}, folder)
         requests = read_jsonl(path)
-        self.assertEqual(len(requests), 2)  # sample + greedy for the entire group
+        self.assertEqual(len(requests), 2)  # sample + reference for the entire group
         group_name = grouped[0]['name']
         mapping = profile.mappings['items'].columns['items_1.csv']
         answer = json.dumps(dict(columns={group_name: {c: hint.model_dump() for c, hint in mapping.items()}}))
@@ -313,14 +387,14 @@ class CanonTests(unittest.TestCase):
                                            {c: h.model_dump() for c, h in mapping.items()}}))
 
         rows = list(requests.values())
-        sample, greedy = rows
+        sample, reference = rows
         # Resolve labels before voting, including an unrelated single label whose
         # identity comes from the request. Reject an incomplete column mapping.
         write_jsonl(folder / 'responses.jsonl', [
             dict(id=sample['id'], choices=[answer_for('  ITEMS_2.CSV  '),
                                           answer_for('model chosen label'),
                                           answer_for(group_name, {})]),
-            dict(id=greedy['id'], choices=[answer_for(group_name.upper())])])
+            dict(id=reference['id'], choices=[answer_for(group_name.upper())])])
         collected = collect_stage(path, folder / 'responses.jsonl', {shop: profile}, {shop: inventory})[shop]
         self.assertEqual(collected.mappings['items'].columns, expanded)
         self.assertEqual(collected.confidence[f'B/{json.dumps(["items", group_name])}/@unparseable'], 1)
@@ -334,7 +408,7 @@ class CanonTests(unittest.TestCase):
         self.assertEqual(set(normalized['columns']), {group_name})
         write_jsonl(folder / 'responses.jsonl', [
             dict(id=sample['id'], choices=[answer_for(group_name)]),
-            dict(id=greedy['id'], choices=[])])
+            dict(id=reference['id'], choices=[])])
         collected = collect_stage(path, folder / 'responses.jsonl', {shop: profile}, {shop: inventory})[shop]
         self.assertEqual(collected.confidence[f'B/{json.dumps(["items", group_name])}/@unparseable'], 3)
         write_jsonl(folder / 'responses.jsonl', [dict(id=row['id'], choices=[answer_for(group_name, {})] * row['n'])
@@ -355,13 +429,13 @@ class CanonTests(unittest.TestCase):
         for key, request in read_jsonl(path).items():
             choices = []
             for i in range(request['n']):
-                name = 'greedy' if json.loads(key)[-1] == 'greedy' else f'label_{i}'
+                name = 'reference' if json.loads(key)[-1] == 'reference' else f'label_{i}'
                 choices.append(json.dumps(dict(tables=[dict(name=name, role='other:' + name, sources=[dict(name=group)])])))
             responses.append(dict(id=key, choices=choices))
         write_jsonl(folder / 'responses.jsonl', responses)
         profile = collect_stage(path, folder / 'responses.jsonl', {}, {shop: inventory})[shop]
         self.assertEqual(len(profile.tables), 1)
-        self.assertEqual(profile.tables[0].name, 'greedy')
+        self.assertEqual(profile.tables[0].name, 'reference')
         self.assertEqual([s.year for s in profile.tables[0].sources], [2025, 2026])
 
     def test_optional_object_vote_keeps_required_fields(self):
