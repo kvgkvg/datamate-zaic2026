@@ -71,7 +71,10 @@ def number(value, decimal='auto', quantity=False):
             multiplier = 1000000
         elif suffix not in ('', 'đ', '₫', 'vnd', '$', '€', '£'):
             return None
-    if re.fullmatch(r'[+-]?\d{1,3}([.,]\d{3})+', raw):
+    if multiplier > 1 and ('.' in raw or ',' in raw) and not ('.' in raw and ',' in raw):
+        # A decimal coefficient precedes k/tr: 1,45tr = 1.45 million.
+        raw = raw.replace(',', '.')
+    elif re.fullmatch(r'[+-]?\d{1,3}([.,]\d{3})+', raw):
         raw = raw.replace(',', '').replace('.', '')
     elif decimal != 'auto':
         raw = raw.replace(',' if decimal == '.' else '.', '').replace(decimal, '.')
@@ -159,7 +162,7 @@ def _source_frame(frame, source):
     return reader._frame(rows[index + 1:], {}, rows[index])
 
 
-def _mapped(profile, table, frames, metrics):
+def _mapped(profile, table, frames, metrics, money_scale=1):
     parts = []
     mapping = profile.mappings[table.name]
     all_columns = {c for columns in mapping.columns.values() for c in columns}
@@ -219,7 +222,11 @@ def _mapped(profile, table, frames, metrics):
             if kind == 'auto':
                 kind = 'number' if target in NUMBERS else 'date' if target in DATES else 'bool' if target in BOOLEANS else 'text'
             if kind in ('number', 'money', 'qty'):
-                parsed = values.map(lambda v: number(v, hint.decimal, kind == 'qty'))
+                from .money import parse_money_column, MONEY
+                if target in MONEY or kind == 'money':
+                    parsed, convention = parse_money_column(values, hint.decimal, money_scale)
+                else:
+                    parsed = values.map(lambda v: number(v, hint.decimal, kind == 'qty'))
                 if kind == 'qty' and 'unit' not in targets:
                     def unit(v):
                         match = re.match(r'^\s*[+-]?[\d.,]+\s*(.*)$', str(v or ''))
@@ -254,6 +261,9 @@ def _mapped(profile, table, frames, metrics):
                 metrics.append(dict(table=table.name, source=source.name, column=column, field=target,
                                 total=int(nonempty.sum()), parsed=int((nonempty & success).sum()),
                                 examples=frame.loc[nonempty & ~success, column].head(5).tolist()))
+                from .money import MONEY
+                if kind in ('number', 'money', 'qty') and (target in MONEY or kind == 'money'):
+                    metrics[-1].update(money_convention=convention, money_scale=money_scale)
             out[target] = parsed
         if table.role in ('sales', 'lines', 'orders') and 'order_id' not in out:
             # Source plus physical row position survives concat and deduplication.
@@ -473,7 +483,7 @@ def _order_headers(frame):
     return result, conflicts
 
 
-def build(profile: Profile | dict, frames: dict[str, pd.DataFrame]):
+def build(profile: Profile | dict, frames: dict[str, pd.DataFrame], *, readme=""):
     """Return tables and measured diagnostics; no source-specific heuristics."""
     if not isinstance(profile, Profile):
         profile = Profile.model_validate(profile)
@@ -481,7 +491,8 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame]):
     metrics, tables, logical_frames, warnings = [], {}, {}, []
     for table in profile.tables:
         try:
-            frame = _mapped(profile, table, frames, metrics)
+            from .money import unit_scale
+            frame = _mapped(profile, table, frames, metrics, unit_scale(readme))
             if table.role in ('sales', 'lines', 'orders'):
                 if 'order_id' not in frame:
                     raise ValueError(f'{table.role} requires order_id; rerun affected Stage B')
@@ -540,6 +551,8 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame]):
             tables['orders'] = explicit.combine_first(derived.set_index('order_id').reindex(explicit.index)).reset_index()
         else:
             tables['orders'] = derived
+    from .money import repair_order_amounts
+    repaired_amounts = repair_order_amounts(tables)
     for role, id_field, name_field in [('lines', 'product_id', 'product_name')]:
         _enrich(tables, role, 'products', id_field, name_field, 'product_id', 'name',
                 dict(product_id='product_id', product_name='name', base_unit='base_unit'))
@@ -665,7 +678,7 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame]):
             frame['extra'] = [{c: r[c] for c in extras if present(r[c])} for r in frame.to_dict('records')]
         # Builder-only join flags and source lineage stay in diagnostics, not user tables.
     diagnostics = dict(status_layers=tables['orders']['_status_layer'].value_counts().to_dict() if 'orders' in tables else {},
-                       warnings=warnings, parse=metrics, duplicate_lines_removed=duplicates, order_conflicts=conflicts,
+                       warnings=warnings, parse=metrics, repaired_order_amount_lines=repaired_amounts, duplicate_lines_removed=duplicates, order_conflicts=conflicts,
                        join_coverage={f'{role}->{c[6:]}': dict(total=len(frame), matched=int(frame[c].sum()),
                                       examples=sample(frame.loc[~frame[c], [k for k in frame if not k.startswith('_')]]))
                                       for role, frame in tables.items() for c in frame if c.startswith('_join_')})
@@ -737,7 +750,8 @@ def save_tables(tables, diagnostics, profile, destination):
 
 def build_shop(profile, shop_folder, destination):
     errors = []
-    tables, diagnostics = build(profile, read_shop(shop_folder, errors=errors))
+    readme = '\n'.join(p.read_text(encoding='utf-8-sig') for p in Path(shop_folder).iterdir() if p.name.casefold() == 'readme.md')
+    tables, diagnostics = build(profile, read_shop(shop_folder, errors=errors), readme=readme)
     diagnostics['warnings'].extend(errors)
     save_tables(tables, diagnostics, profile, destination)
     return tables, diagnostics

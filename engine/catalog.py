@@ -23,6 +23,13 @@ def render_catalog(shop=None):
                  'unanswerable chỉ khi period_outside_data hoặc info_not_recorded được kiểm chứng; lỗi engine→abstain. '
                  '“nào ... nhất”→group_by + rank k=1; top N→rank k=N + list; '
                  '“trung bình mỗi đơn”→avg_order_value; “đóng góp % doanh thu”→revenue share_of_total. '
+                 'busiest_day = ngày có NHIỀU ĐƠN nhất. '
+                 '“ngày/tháng nào doanh thu cao nhất”→revenue, group_by day/month, rank desc k=1. '
+                 'avg_order_value = trung bình mỗi đơn (doanh thu/số đơn). '
+                 'weekday_average_revenue chỉ khi hỏi “trung bình mỗi thứ X”. '
+                 'avg_purchase_price = giá nhập bình quân theo số lượng nhập. '
+                 '“nhóm X”→category filter, không phải product_name. '
+                 '“ca chiều so với ca sáng”→shift comparison, baseline morning. '
                  'Thực thể mơ hồ→abstain; hoà theo mã tăng.')
     return '\n'.join(lines)
 

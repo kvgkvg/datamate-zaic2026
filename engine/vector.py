@@ -152,5 +152,5 @@ def fast(name, shop, period, filters=(), group_by=(), **params):
             # Product groups originate from goods, while their revenue can include
             # service lines sharing that same product key (the reference semantics).
             keys = rows.loc[rows['is_goods'],list(group_by)].dropna().drop_duplicates()
-            rows = rows.merge(keys,on=list(group_by),how='inner')
+            rows = rows.merge(keys,on=list(group_by),how='inner',validate='many_to_one')
     return reduce(name, rows, group_by)

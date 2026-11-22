@@ -78,6 +78,11 @@ def restore_sales(tables):
 class Shop:
     def __init__(self, tables, as_of=None, *, data_start=None, data_end=None, metadata=None):
         self.tables = {k: records(v) for k, v in tables.items()}
+        # Header lookup is many-to-one even for old canonical snapshots.
+        if self.tables.get('orders') and len({r['order_id'] for r in self.tables['orders']}) < len(self.tables['orders']):
+            from canon.builder import _order_headers
+            headers, _ = _order_headers(pd.DataFrame(self.tables['orders']))
+            self.tables['orders'] = records(headers)
         self.metadata = metadata or {}
         from canon.headers import restore_order_dates
         restore_order_dates(self.tables)

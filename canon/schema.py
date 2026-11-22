@@ -221,3 +221,9 @@ def fields_for(role):
 def mapping_fields_for(role):
     """Allowed mapping targets, including preservation as an extra column."""
     return set(fields_for(role)) | {'extra'}
+
+# Monetary fields only: quantities and conversion factors never inherit money units.
+MONEY = {'goods_total', 'order_discount', 'shipping_fee', 'payable_total',
+         'paid_at_order', 'debt_remaining_at_end', 'unit_price', 'line_discount',
+         'line_amount', 'cost_per_unit', 'cost_base', 'price', 'amount',
+         'receipt_total', 'unit_cost', 'new_price', 'old_price'}
