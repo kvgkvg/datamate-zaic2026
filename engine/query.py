@@ -3,9 +3,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any, Literal
+from functools import lru_cache
 from pydantic import BaseModel, Field, ConfigDict
-from rapidfuzz.fuzz import WRatio
+from rapidfuzz.fuzz import WRatio, token_set_ratio
 import unicodedata
+import re
 from .core import identity, day
 from .errors import Unanswerable, Abstain, Ambiguous
 from .period import PeriodSpec, Comparator, resolve, previous
@@ -77,6 +79,40 @@ def folded(text):
     return identity(''.join(c for c in unicodedata.normalize('NFD',text) if not unicodedata.combining(c)))
 
 
+@lru_cache(maxsize=32768)
+def entity_tokens(text):
+    text = str(text).replace('đ', 'd').replace('Đ', 'D')
+    text = ''.join(c for c in unicodedata.normalize('NFD', text) if not unicodedata.combining(c)).casefold()
+    # Unit suffixes remain tokens: 500mg == 500 mg, sizes/numbers are never dropped.
+    return re.findall(r'[a-z]+|\d+', text)
+
+
+@lru_cache(maxsize=32768)
+def entity_score(text, alias):
+    needle, target = folded(text), folded(alias)
+    if needle == target: return 100.0
+    left, right = entity_tokens(text), entity_tokens(alias)
+    a, b = set(left), set(right)
+    score = WRatio(needle, target)
+    if a and b:
+        # Only complete tokens establish containment; "An" is not in "Loan".
+        if a <= b or b <= a:
+            score = max(score, 94.0)
+        else:
+            score = max(score, min(94.0, token_set_ratio(' '.join(left), ' '.join(right))))
+        # Initialisms such as H10V vs hộp 10 vỉ retain every numeric component.
+        compact = ''.join(t if t.isdigit() else t[0] for t in right)
+        reverse = ''.join(t if t.isdigit() else t[0] for t in left)
+        if (len(right) >= 3 and needle == compact) or (len(left) >= 3 and target == reverse):
+            score = max(score, 94.0)
+    # A conflicting recorded strength/size cannot be repaired by fuzzy spelling.
+    numbers_a = {t for t in left if t.isdigit()}
+    numbers_b = {t for t in right if t.isdigit()}
+    if numbers_a and numbers_b and not (numbers_a <= numbers_b or numbers_b <= numbers_a):
+        score = min(score, 79.0)
+    return score
+
+
 class EntityResolver:
     def __init__(self, shop): self.shop=shop
 
@@ -100,12 +136,20 @@ class EntityResolver:
             for r in s.tables.get('purchases',[]): add(r.get('supplier'),r.get('supplier'))
         else:
             raise Abstain(f'Chiều không hỗ trợ phân giải: {dim}', 'unsupported_dimension')
-        needle=folded(text)
-        return sorted([Candidate(k,name,max(100.0 if needle==folded(a) else WRatio(needle,folded(a)) for a in aliases))
+        return sorted([Candidate(k,name,max(entity_score(text,a) for a in aliases))
                        for k,(name,aliases) in choices.items()],key=lambda c:(-c.score,c.code))
 
     def resolve(self,dim,text,min_score=80,margin=8):
         candidates=self.candidates(dim,text)
+        # An actual catalogue code takes precedence over all name matches.
+        exact_codes = [c for c in candidates if folded(c.code) == folded(text)]
+        if dim in ('product', 'product_id', 'product_name'):
+            exact_codes = [c for c in exact_codes if self.shop.products.get(c.code, {}).get('product_id')]
+        if len(exact_codes) == 1: return exact_codes[0]
+        exact_names = [c for c in candidates if c.score == 100]
+        if len(exact_names) == 1: return exact_names[0]
+        if len(exact_names) > 1:
+            raise Ambiguous('Tên thực thể không duy nhất', exact_names[:5])
         if not candidates or candidates[0].score<min_score: raise Ambiguous('Không tìm thấy thực thể chắc chắn',candidates[:5])
         if len(candidates)>1 and candidates[0].score-candidates[1].score<margin:
             raise Ambiguous('Tên thực thể không duy nhất',candidates[:5])
@@ -116,6 +160,9 @@ class EntityResolver:
         if not isinstance(text, str): raise Abstain('Giá trị thực thể phải là chuỗi', 'invalid_spec')
         dim = ALIASES.get(dim, dim)
         if dim == 'product':
+            codes = [c for c in self.candidates(dim, text)
+                     if folded(c.code) == folded(text) and self.shop.products.get(c.code, {}).get('product_id')]
+            if len(codes) == 1: return dim, codes[0]
             categories = [c for c in self.candidates('category', text)
                           if folded(c.code) == folded(text)]
             if len(categories) == 1: return 'category', categories[0]
@@ -124,7 +171,7 @@ class EntityResolver:
                 return dim, self.resolve(dim, text)
             needle = folded(text)
             supersets = [c for c in products
-                         if needle and needle != folded(c.name) and needle in folded(c.name)]
+                         if needle and set(entity_tokens(text)) < set(entity_tokens(c.name))]
             if len(supersets) > 1:
                 raise Ambiguous('Tên thực thể không duy nhất', supersets[:5])
         return dim, self.resolve(dim, text)

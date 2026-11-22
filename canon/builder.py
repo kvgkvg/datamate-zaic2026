@@ -273,6 +273,32 @@ def _mapped(profile, table, frames, metrics, money_scale=1):
             groups = frame[ordinal] if ordinal else [None] * len(out)
             out['order_id'] = [source.name + '::' + ('ticket:' + str(v).strip() if present(v) else 'row:' + str(i))
                                for i, v in enumerate(groups, start=(source.header_row or 1) + 1)]
+        if table.role in ('sales', 'lines', 'orders'):
+            # Reject export furniture before fill-down can turn it into a sale.
+            repeated = frame.apply(lambda row: sum(
+                present(v) and slug(str(v)) == slug(str(c))
+                for c, v in row.items()) >= 2, axis=1)
+            blank = frame.apply(lambda row: not any(present(v) for v in row), axis=1)
+            def summary(row):
+                labels = [row.get(c) for c in ('order_id', 'product_name', 'customer_name')]
+                return (any(re.match(r'^(?:tong(?:ngay|thang|cong|ket)?|congngay|congthang|subtotal|grandtotal)(?:\d|$)',
+                                     slug(str(v or '')).replace('_', '')) for v in labels)
+                        and not any(present(row.get(c)) for c in ('product_id', 'qty', 'unit_price')))
+            totals = out.apply(summary, axis=1)
+            def annotation(row):
+                cells = [(c, str(v).strip()) for c, v in row.items() if present(v)]
+                return (len(cells) == 1 and cells[0][0] in columns
+                        and columns[cells[0][0]].field in ('order_date', 'order_ts')
+                        and bool(re.match(r'^(?:ghi_chu|chu_thich|note|notes)(?:_|$)', slug(cells[0][1]))))
+            annotations = frame.apply(annotation, axis=1)
+            keep = ~(repeated | blank | totals | annotations)
+            if not keep.all():
+                metrics.append(dict(table=table.name, source=source.name,
+                                    excluded_export_rows=int((~keep).sum()),
+                                    repeated_headers=int(repeated.sum()), blank_rows=int(blank.sum()),
+                                    subtotal_rows=int(totals.sum()), annotation_rows=int(annotations.sum())))
+            out = out.loc[keep].copy()
+            raw_out = raw_out.loc[keep].copy()
         fill_down = list(rule.fill_down) if rule else []
         if table.role in ('sales', 'lines') and 'order_id' in out and 'order_id' not in fill_down:
             fill_down.append('order_id')
@@ -501,12 +527,16 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame], *, readme=""
                     warnings.append(dict(table=table.name, kind='missing_order_id', rows=int(missing.sum())))
                     frame = frame.loc[~missing].copy()
             rules = profile.rules.get(table.name)
-            if table.role in ('sales', 'lines', 'orders') and 'order_date' not in frame:
+            if table.role in ('sales', 'lines', 'orders'):
                 from .headers import recorded_day
                 def sale_day(row):
                     dates = recorded_day(row)
                     return next(iter(dates)) if len(dates) == 1 else None
-                frame['order_date'] = [sale_day(row) for row in frame.to_dict('records')]
+                recovered = pd.Series([sale_day(row) for row in frame.to_dict('records')], index=frame.index)
+                if 'order_date' in frame:
+                    frame['order_date'] = frame['order_date'].where(frame['order_date'].map(present), recovered)
+                else:
+                    frame['order_date'] = recovered
             if table.role in ('sales', 'lines'):
                 # Rulebook section 8: headers belong to the whole order, even
                 # when the export repeats its id or Stage C omitted fill_down.

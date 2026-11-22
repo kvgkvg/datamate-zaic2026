@@ -110,6 +110,20 @@ class Shop:
             for field in ('name', 'base_unit', 'category', 'brand', 'size', 'active_ingredient'):
                 value = r.get('product_name') if field == 'name' else r.get(field)
                 if product.get(field) is None and value is not None: product[field] = value
+        # Without catalogue codes, spelling variants identify the same recorded
+        # name. With codes, duplicate names remain distinct and ambiguous.
+        from .query import folded
+        name_keys = {}
+        for code, product in sorted(self.products.items()):
+            if not product.get('product_id'):
+                name_keys.setdefault(folded(product.get('name')), code)
+        for code, product in list(self.products.items()):
+            if not product.get('product_id') and name_keys.get(folded(product.get('name'))) != code:
+                del self.products[code]
+        for line in self.tables.get('lines', []):
+            if not line.get('product_id') and line.get('product_name'):
+                code = name_keys.get(folded(line['product_name']))
+                if code is not None: line['product_name'] = code
         base_units = {}
         for row in self.tables.get('lines', []):
             key = str(row.get('product_id') or row.get('product_name') or '')
