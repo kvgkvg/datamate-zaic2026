@@ -15,7 +15,7 @@ from engine.measures import REGISTRY
 from llm.remote_runner import run_batch
 from scripts.common import ROOT, DATA_ROOT
 from .common import read, write, append, repair
-from .prompt import Retriever, summarize, build_messages
+from .prompt import Retriever, summarize, build_messages, request_schema
 from .vote import vote, decide
 
 
@@ -132,7 +132,7 @@ def vote_stage(folder, questions, split, n, calibration=None):
 
 
 async def generate(folder, questions, rulebook, canon_dir, profile_dir, bank, n, model,
-                   concurrency=32, max_tokens=4096, base_url='http://localhost:8000/v1', complete=None):
+                   concurrency=32, max_tokens=3072, base_url='http://localhost:8000/v1', complete=None):
     requests = []
     summaries = []
     retriever = Retriever(read(bank))
@@ -148,9 +148,9 @@ async def generate(folder, questions, rulebook, canon_dir, profile_dir, bank, n,
             for mode,count in [('reference',1),('sample',n-1)]:
                 if not count: continue
                 requests.append(dict(id=json.dumps([q['id'],model,mode]), question_id=q['id'], source=model,
-                                     messages=messages, n=count,temperature=.7,max_tokens=max_tokens,
-                                     extra={'top_p':.8, 'top_k':20, 'chat_template_kwargs':{'enable_thinking':False},
-                                            'structured_outputs':{'json':QuerySpec.model_json_schema()}}))
+                                     messages=messages, n=count,temperature=.6,max_tokens=max_tokens,
+                                     extra={'top_p':.95, 'top_k':20, 'chat_template_kwargs':{'enable_thinking':True},
+                                            'structured_outputs':{'json':request_schema(summary)}}))
         del shop
         progress(folder,'prepare',index+1,len(grouped),started)
     write(Path(folder)/'summaries.jsonl',summaries)
@@ -179,7 +179,7 @@ async def generate(folder, questions, rulebook, canon_dir, profile_dir, bank, n,
 
 def run(split='train', stage='all', n=6, run_dir=None, data_root=DATA_ROOT, canon_dir=None,
         profile_dir=None, bank=None, calibration=None, model='qwen3-14b', workers=4,
-        concurrency=32, max_tokens=4096, base_url='http://localhost:8000/v1', complete=None):
+        concurrency=32, max_tokens=3072, base_url='http://localhost:8000/v1', complete=None):
     if n<1 or workers<1 or concurrency<1: raise ValueError('n, workers, concurrency must be positive')
     data_root = Path(data_root)
     folder = Path(run_dir or ROOT/f'artifacts/runs/pipeline_{split}'); folder.mkdir(parents=True,exist_ok=True)
@@ -232,7 +232,7 @@ def main():
     parser.add_argument('--base-url',default='http://localhost:8000/v1')
     parser.add_argument('--workers',type=int,default=4)
     parser.add_argument('--concurrency',type=int,default=32)
-    parser.add_argument('--max-tokens',type=int,default=4096)
+    parser.add_argument('--max-tokens',type=int,default=3072)
     args = vars(parser.parse_args())
     if args['data_root'] is None: args['data_root'] = DATA_ROOT
     run(**args)

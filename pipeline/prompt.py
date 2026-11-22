@@ -5,7 +5,8 @@ import re
 import unicodedata
 from collections import Counter
 from datetime import date
-from engine.catalog import render_catalog
+from functools import lru_cache
+from engine import QuerySpec
 from engine.measures import REGISTRY
 
 
@@ -38,58 +39,189 @@ class Retriever:
         return [self.bank[i] for i,_ in ranked if self.bank[i].get('id') != exclude_id][:k]
 
 
+VALUE_FIELDS = ('category', 'payment_method', 'channel', 'customer_group', 'base_unit',
+                'brand', 'size', 'active_ingredient')
+PROMPT_BUDGET = 24_000
+
+
+def compact(value):
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+
+
+def render_summary(summary):
+    lines = [f"{role} ({table['rows']} rows): "+','.join(table['fields'])
+             for role,table in summary['tables'].items()]
+    lines.extend(f"{field} (total={entry['total']}): "+compact(entry['values'])
+                 for field,entry in summary.get('values', {}).items())
+    lines.append(f"data_start={summary['data_start']};data_end={summary['data_end']}")
+    return '\n'.join(lines)
+
+
 def summarize(shop):
-    tables = {}
+    """Expose capabilities, never entity inventories or profiler confidence."""
+    tables, values = {}, {field: set() for field in VALUE_FIELDS}
     for role, rows in shop.tables.items():
-        fields = sorted({k for r in rows for k,v in r.items() if v is not None})
-        tables[role] = dict(rows=len(rows), fields=fields)
-    lists = {}
-    for field in ('category','base_unit','unit','payment_method','channel','active_ingredient','is_rx','size','brand'):
-        values = sorted({str(r[field]) for rows in shop.tables.values() for r in rows if r.get(field) is not None})
-        if values: lists[field] = dict(values=values[:60], total=len(values))
-    return dict(tables=tables, values=lists, data_start=str(shop.data_start), data_end=str(shop.data_end),
-                confidence=shop.metadata.get('confidence', {}))
+        # load_shop exposes aliases for other tables; report each table once.
+        if role.startswith('other:') and 'other_'+role[6:] in shop.tables:
+            continue
+        fields = set()
+        for row in rows:
+            for field, value in row.items():
+                if value is None or field.startswith('x_') or field in ('extra', 'aliases'):
+                    continue
+                fields.add(field)
+                if field in values:
+                    values[field].add(str(value))
+            # Coffee sizes can be encoded in product names; expose only the size.
+            if role == 'products':
+                match = re.search(r'\(([ML])\)\s*$', str(row.get('name', '')), re.I)
+                if match:
+                    values['size'].add(match.group(1).upper())
+        tables[role] = dict(rows=len(rows), fields=sorted(fields))
+    summary = dict(tables=tables,
+                   values={f: dict(values=sorted(v)[:15], total=len(v)) for f,v in values.items() if v},
+                   data_start=str(shop.data_start), data_end=str(shop.data_end))
+    # Values are hints only; retain counts and complete capability lists under pressure.
+    while len(render_summary(summary)) > 1500:
+        candidates = [v['values'] for v in summary['values'].values() if v['values']]
+        if not candidates:
+            break
+        max(candidates, key=lambda v: len(compact(v))).pop()
+    return summary
 
 
-def rule_sections(rulebook, summary):
-    """Keep general rules including §9; select industry subsections by field keywords."""
-    sections = re.split(r'(?m)(?=^#{2,3} )', rulebook)
-    keywords = {
-        'ca phe': ('size','topping'), 'nha thuoc': ('active_ingredient','is_rx','lots','expiry'),
-        'vat lieu xay dung': ('deliveries','delivery_batches','bulk'),
-        'me va be': ('brand','diaper','baby'), 'sua xe': ('repair','service','vehicle'),
-        'cua hang dien thoai': ('imei','warranty','phone','serial'),
-    }
-    capabilities = strip_accents(json.dumps(summary, ensure_ascii=False))
-    chosen = []
-    for section in sections:
-        if not section.startswith('### '): chosen.append(section); continue
-        title = strip_accents(section.splitlines()[0][4:])
-        keys = keywords.get(title, tuple(re.findall(r'\w+', title)))
-        if any(re.search(r'(?<!\w)'+re.escape(key)+r'(?!\w)',capabilities) for key in keys): chosen.append(section)
-    return ''.join(chosen)
+# Fixed paraphrase of §2, independent of shop identity and question.
+TIME_SUMMARY = (
+    '2. Thời gian: as_of_date là hôm nay; bỏ phát sinh tương lai. '
+    'Phát sinh ngày X chỉ trong ngày; tồn/nợ đến X tích lũy từ đầu dữ liệu tới hết X. '
+    'Khoảng gồm hai đầu; N ngày gần nhất gồm hôm nay. Trên/dưới N loại N, từ N gồm N. '
+    'Tuần bắt đầu thứ Hai: tuần này đến hôm nay, tuần trước đủ Hai–Chủ nhật. '
+    'Tháng M/Y đủ tháng; tháng này đến hôm nay, so tháng trước cùng số ngày (chặn cuối tháng). '
+    'Đầu năm tới nay: 01/01–hôm nay. Tháng/quý thiếu năm: năm nay nếu không ở tương lai, '
+    'nếu sau hôm nay dùng năm trước; quý dương lịch. '
+    'Tết Y: 23 Chạp năm âm Y−1 tới 10 Giêng Y, tra calendar.csv; trước Tết là cùng số ngày liền trước. '
+    'Ca sáng 06:00–13:59, chiều 14:00–21:59 theo giờ tạo đơn; so chiều với sáng lấy sáng làm mốc.'
+)
+
+INDUSTRIES = {
+    'ca phe': ('size', 'topping'),
+    'nha thuoc': ('lots', 'is_rx', 'rx', 'active_ingredient', 'expiry'),
+    'vat lieu xay dung': ('deliveries', 'delivery_batches'),
+    'dien thoai': ('imei', 'trade_in', 'trade-in'),
+    'sua xe': ('repair', 'repair tickets', 'repair_tickets', 'vehicle_repair'),
+    'me va be': ('voucher', 'vouchers', 'voucher_id', 'points', 'loyalty_points', 'size bim', 'size_bim', 'bim', 'diaper'),
+}
+
+
+def industry_for(title):
+    title = strip_accents(title).replace('&', 'va')
+    return next((industry for industry in INDUSTRIES if industry in title), None)
+
+
+@lru_cache(maxsize=8)
+def rule_rows(rulebook):
+    """Index individual Markdown rows/bullets with their section path."""
+    rows, section, subsection = [], '', ''
+    for line in rulebook.splitlines():
+        line = line.strip()
+        if line.startswith('## '):
+            section, subsection = line[3:], ''
+            continue
+        if line.startswith('### '):
+            subsection = line[4:]
+            continue
+        if not line or line.startswith('#'):
+            continue
+        if line.startswith('|'):
+            cells = [c.strip() for c in line.strip('|').split('|')]
+            if all(re.fullmatch(r'[: -]+', c) for c in cells):
+                continue
+            if cells[0] in ('Luật', 'Cách nói', 'Tên gọi', 'Cách ghi', 'type', 'Từ'):
+                continue
+            line = ': '.join(cells)
+        elif line.startswith(('- ', '* ')):
+            line = line[2:]
+        # Short prose rules are also useful in sections without Markdown tables.
+        title = section + (' / '+subsection if subsection else '')
+        rows.append((title, line, industry_for(subsection)))
+    return tuple(rows)
+
+
+def rule_sections(rulebook, summary, question=''):
+    """Top eight BM25 word/character-ngram rows plus applicable industry rows."""
+    capabilities = strip_accents(compact(summary))
+    capabilities += ' '+capabilities.replace('_', ' ').replace('-', ' ')
+    matched = {industry for industry, keys in INDUSTRIES.items()
+               if any(re.search(r'(?<!\w)'+re.escape(key)+r'(?!\w)', capabilities) for key in keys)}
+    sizes = summary.get('values', {}).get('size', {}).get('values', [])
+    if not any(str(size).strip('() ').upper() in ('M', 'L') for size in sizes):
+        matched.discard('ca phe')
+    rows = [r for r in rule_rows(rulebook)
+            if not re.match(r'^2[.\s]', r[0]) and (r[2] is None or r[2] in matched)]
+    docs = [tokens(title+' '+rule) for title,rule,_ in rows]
+    query = tokens(question)
+    df = Counter(term for doc in docs for term in doc)
+    avg = sum(sum(doc.values()) for doc in docs)/max(1,len(docs)) or 1
+    def score(doc):
+        length = sum(doc.values())
+        return sum(math.log(1+(len(docs)-df[t]+.5)/(df[t]+.5)) *
+                   doc[t]*2.2/(doc[t]+1.2*(.25+.75*length/avg))
+                   for t in query if t in doc)
+    ranked = sorted(range(len(rows)), key=lambda i: (-score(docs[i]), i))[:8]
+    chosen = set(ranked) | {i for i,r in enumerate(rows) if r[2] in matched}
+    return TIME_SUMMARY+'\n'+'\n'.join(f'[{title}] {rule}' for i,(title,rule,_) in enumerate(rows) if i in chosen)
+
+
+def available_measures(summary):
+    tables = summary['tables']
+    alternatives = {'stock_at_end': any(t in tables for t in ('stock', 'stock_ledger')),
+                    'other_tables': any(t.startswith(('other_', 'other:')) for t in tables)}
+    return sorted(name for name, measure in REGISTRY.items()
+                  if alternatives.get(name, True)
+                  if all(cap.split('.')[0] in summary['tables'] and
+                         ('.' not in cap or cap.split('.',1)[1] in summary['tables'][cap.split('.')[0]]['fields'])
+                         for cap in measure.required_capabilities))
+
+
+def available_dims(summary):
+    fields = {f for table in summary['tables'].values() for f in table['fields']}
+    aliases = {'product': ('product_id','product_name','product'),
+               'customer': ('customer_id','customer_name','customer'),
+               'staff': ('staff_id','staff_name'), 'staff_id': ('staff_id','staff_name')}
+    return sorted(fields | {dim for dim, sources in aliases.items() if fields.intersection(sources)})
+
+
+def request_schema(summary):
+    """Constrain a fresh QuerySpec schema; keep all other validation unchanged."""
+    schema = QuerySpec.model_json_schema()
+    measures, dims = available_measures(summary), available_dims(summary)
+    schema['properties']['measure']['enum'] = measures+['unanswerable']
+    schema['$defs']['Filter']['properties']['dim']['enum'] = dims
+    schema['properties']['group_by']['items']['enum'] = dims
+    # rank.by remains nullable, as in QuerySpec.
+    schema['$defs']['Rank']['properties']['by']['anyOf'][0]['enum'] = sorted(set(dims+measures))
+    return schema
 
 
 def build_messages(question, shop, rulebook, retriever=None, summary=None):
-    summary = summary or summarize(shop)
-    # Filter field-level requirements as well as missing tables.
-    allowed = set()
-    for name, measure in REGISTRY.items():
-        if all(cap.split('.')[0] in summary['tables'] and
-               ('.' not in cap or cap.split('.',1)[1] in summary['tables'][cap.split('.')[0]]['fields'])
-               for cap in measure.required_capabilities): allowed.add(name)
-    catalog = '\n'.join(line for line in render_catalog(shop).splitlines()
-                        if '|' not in line or line.split('|',1)[0] in allowed or line.startswith('SỐ ĐO'))
+    summary = summary if summary is not None else summarize(shop)
+    catalog = '\n'.join(f'{name}: {REGISTRY[name].description_vi}' for name in available_measures(summary))
+    catalog += '\nCHIỀU: '+', '.join(available_dims(summary))
     system = ('Chỉ xuất một JSON QuerySpec hợp lệ, không tính đáp án, không viết mã. '
-              'Nếu khái niệm không có trong danh mục hoặc shop thiếu thông tin: measure="unanswerable", '
-              'period={"kind":"all_data"}, params={"reason":"lý do"}. '
-              'Giữ tên/mã trong dữ liệu; entities dùng cho tên chưa chắc. '
+              'CHỈ dùng measure="unanswerable" nếu câu hỏi cần khái niệm ngoài danh mục hoặc '
+              'thông tin shop không ghi; nếu không, chọn số đo gần nhất. Engine kiểm tra lại khả năng dữ liệu. '
+              'Khi unanswerable: period={"kind":"all_data"}, params={"reason":"lý do"}. '
+              'Giữ tên/mã từ câu hỏi; entities dùng cho tên cần engine phân giải. '
               'weekday_average_revenue dùng period.kind=weekday với within là kỳ gốc; '
-              'weekday 0=thứ Hai. number/percent là số JSON; boolean là true/false; '
+              'weekday 0=thứ Hai. number/percent là số JSON; boolean true/false; '
               'date YYYY-MM-DD hoặc YYYY-MM; list có thứ tự; table={columns,rows}.\n' + catalog +
-              '\nQUY TẮC CỦA SPLIT:\n' + rule_sections(rulebook,summary))
+              '\nQUY TẮC CỦA SPLIT:\n' + rule_sections(rulebook,summary,question['question']))
     as_of = question['as_of_date']
-    examples = retriever.retrieve(question['question'], exclude_id=question['id']) if retriever else []
+    examples = retriever.retrieve(question['question'], k=6, exclude_id=question['id']) if retriever else []
+    examples = [dict(question=e['question'], as_of=e['as_of'], spec=e['spec']) for e in examples]
     user = dict(as_of=as_of, weekday=date.fromisoformat(as_of).strftime('%A'),
-                question=question['question'], shop=summary, exemplars=examples)
-    return [dict(role='system',content=system),dict(role='user',content=json.dumps(user,ensure_ascii=False))]
+                question=question['question'], shop=render_summary(summary), exemplars=examples)
+    messages = [dict(role='system',content=system), dict(role='user',content=compact(user))]
+    size = sum(len(m['content']) for m in messages)
+    assert size <= PROMPT_BUDGET, f'Prompt budget exceeded: {size} > {PROMPT_BUDGET} chars'
+    return messages
