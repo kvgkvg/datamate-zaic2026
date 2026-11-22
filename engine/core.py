@@ -63,9 +63,12 @@ def restore_sales(tables):
             if line.get('qty') is not None and line.get('unit_price') is not None:
                 line['line_amount'] = line['qty'] * line['unit_price'] - (line.get('line_discount') or 0)
                 line.setdefault('derivations', []).append('line_amount=qty*unit_price-line_discount')
-            elif counts[line.get('order_id')] == 1 and order.get('goods_total') is not None:
-                line['line_amount'] = order['goods_total']
-                line.setdefault('derivations', []).append('line_amount=single_order.goods_total')
+            elif counts[line.get('order_id')] == 1:
+                for field in ('goods_total', 'payable_total'):
+                    if order.get(field) is not None:
+                        line['line_amount'] = order[field]
+                        line.setdefault('derivations', []).append('line_amount=single_order.'+field)
+                        break
         # Canonical order-only ledgers have one synthetic non-goods line.
         # goods_total is the recorded merchandise subtotal, never payable_total
         # (which can contain order discounts, tax and shipping).
@@ -78,6 +81,20 @@ def restore_sales(tables):
 class Shop:
     def __init__(self, tables, as_of=None, *, data_start=None, data_end=None, metadata=None):
         self.tables = {k: records(v) for k, v in tables.items()}
+        # Legacy snapshots can store canonical dates as strings. Normalize the
+        # vocabulary once, before either row or vector execution sees it.
+        from canon.schema import DATES, NUMBERS
+        from canon.builder import parse_date, number
+        for rows in self.tables.values():
+            for row in rows:
+                for field in DATES & row.keys():
+                    value = row[field]
+                    if value is not None:
+                        parsed = parse_date(value)
+                        row[field] = (parsed.to_pydatetime() if field in ('order_ts', 'ts') else parsed.date()) if parsed is not None else None
+                for field in NUMBERS & row.keys():
+                    if row[field] is not None and isinstance(row[field],str):
+                        row[field] = number(row[field])
         # Header lookup is many-to-one even for old canonical snapshots.
         if self.tables.get('orders') and len({r['order_id'] for r in self.tables['orders']}) < len(self.tables['orders']):
             from canon.builder import _order_headers

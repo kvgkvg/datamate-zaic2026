@@ -20,9 +20,13 @@ class Comparator(str, Enum):
     ne = 'ne'
 
     def test(self, left, right):
-        return {'gt': lambda: left > right, 'ge': lambda: left >= right,
-                'lt': lambda: left < right, 'le': lambda: left <= right,
-                'eq': lambda: left == right, 'ne': lambda: left != right}[self.value]()
+        try:
+            return {'gt': lambda: left > right, 'ge': lambda: left >= right,
+                    'lt': lambda: left < right, 'le': lambda: left <= right,
+                    'eq': lambda: left == right, 'ne': lambda: left != right}[self.value]()
+        except TypeError:
+            from .errors import Abstain
+            raise Abstain('Kiểu dữ liệu không phù hợp phép so sánh', 'invalid_spec')
 
 
 class PeriodSpec(BaseModel):

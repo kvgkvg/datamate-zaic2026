@@ -1,5 +1,6 @@
 """Deterministic syntax repairs; never consult questions, dates of today, or answers."""
 from copy import deepcopy
+import calendar
 import json
 import re
 from .query import QuerySpec
@@ -78,6 +79,26 @@ def repair_spec(raw):
                 output[key] = clean(item, prop, path+'.'+key)
             if node.get('title') == 'PeriodSpec':
                 kind = output.get('kind'); date = output.get('date')
+                end = output.get('end')
+                if kind == 'date_range' and isinstance(end,str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}',end):
+                    year, month, day = map(int,end.split('-'))
+                    if 1 <= year <= 9999 and 1 <= month <= 12:
+                        last = calendar.monthrange(year,month)[1]
+                        if last < day <= 31:
+                            output['end'] = f'{year:04}-{month:02}-{last:02}'
+                            changes.append(path+'.end:month_end_clamped')
+                # These bounds are unused by the period resolver. A model often
+                # supplies every schema field, including an impossible month end.
+                # Drop only redundant bounds; explicit date_range bounds still
+                # validate strictly instead of silently shifting the query.
+                if kind != 'date_range':
+                    for bound in ('start', 'end'):
+                        if isinstance(output.get(bound),str):
+                            from datetime import date as Date
+                            try: Date.fromisoformat(output[bound])
+                            except ValueError:
+                                output.pop(bound)
+                                changes.append(path+'.'+bound+':invalid_redundant_bound')
                 original_month = (output.get('year'),output.get('month'),date)
                 if kind == 'month' and isinstance(date, str) and re.fullmatch(r'\d{4}-\d{2}(?:-\d{2})?', date):
                     if output.get('year') is None: output['year'] = int(date[:4])

@@ -26,6 +26,8 @@ def select(rows, filters=()):
         if hasattr(f, 'model_dump'): f = f.model_dump()
         dim, op = f['dim'], f.get('op', 'eq')
         val = f.get('values') if f.get('values') is not None else f.get('value')
+        from .filtering import filter_value
+        val = filter_value(dim, val)
         if rows and all(dim not in r for r in rows): raise Unanswerable(f'Thiếu chiều {dim}')
         if op in ('in', 'not_in'):
             rows = [r for r in rows if (r.get(dim) in val) == (op == 'in')]

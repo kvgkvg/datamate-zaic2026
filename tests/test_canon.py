@@ -551,8 +551,11 @@ class CanonTests(unittest.TestCase):
         failures = {c['name'] for c in report['checks'] if c['passed'] is False}
         self.assertTrue(next(c for c in report['checks'] if c['name'] == 'qty_base_availability')['passed'])
         for name in ['join:lines->products', 'join:lines->orders',
-                     'date_range:order_date', 'line_amount_arithmetic', 'goods_total_vs_lines', 'parse:items_2.csv/Amount']:
+                     'date_range:order_date', 'goods_total_vs_lines', 'parse:items_2.csv/Amount']:
             self.assertIn(name, failures)
+        # Missing amounts now derive from recorded qty/price; malformed raw
+        # input still fails the independent parse check above.
+        self.assertNotIn('line_amount_arithmetic', failures)
         self.assertTrue(next(c for c in report['checks'] if c['name'] == 'join:lines->products')['examples'])
 
     def test_header_override_fill_boundaries_pickle_and_cycle(self):

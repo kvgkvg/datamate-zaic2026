@@ -166,6 +166,13 @@ class EntityResolver:
             categories = [c for c in self.candidates('category', text)
                           if folded(c.code) == folded(text)]
             if len(categories) == 1: return 'category', categories[0]
+            # Explicit category/group syntax is resolved against a recorded
+            # dimension. Keep a category filter rather than selecting one item.
+            category_text = re.sub(r'^(?:nh[oó]m(?:\s+h[aà]ng)?|lo[aạ]i|category|group)\s+', '', text.strip(), flags=re.I)
+            if category_text != text.strip():
+                categories = [c for c in self.candidates('category',category_text) if c.score==100]
+                if len(categories)==1: return 'category', categories[0]
+                if len(categories)>1: raise Ambiguous('Tên thực thể không duy nhất',categories[:5])
             products = self.candidates('product', text)
             if products and products[0].score == 100:
                 return dim, self.resolve(dim, text)

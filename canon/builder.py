@@ -265,6 +265,11 @@ def _mapped(profile, table, frames, metrics, money_scale=1):
                 if kind in ('number', 'money', 'qty') and (target in MONEY or kind == 'money'):
                     metrics[-1].update(money_convention=convention, money_scale=money_scale)
             out[target] = parsed
+            # A mapped sale date can carry an explicit clock. Date-only cells
+            # must never manufacture midnight as a recorded order time.
+            if target == 'order_date' and 'order_ts' not in targets:
+                timed = values.map(lambda v: bool(re.search(r'[ T]\d{1,2}:\d{2}', str(v or ''))))
+                out['order_ts'] = parsed.where(timed)
         if table.role in ('sales', 'lines', 'orders') and 'order_id' not in out:
             # Source plus physical row position survives concat and deduplication.
             # A mapped ordinal/ticket can explicitly group repeated rows.
@@ -280,18 +285,51 @@ def _mapped(profile, table, frames, metrics, money_scale=1):
                 for c, v in row.items()) >= 2, axis=1)
             blank = frame.apply(lambda row: not any(present(v) for v in row), axis=1)
             def summary(row):
-                labels = [row.get(c) for c in ('order_id', 'product_name', 'customer_name')]
+                labels = list(row.values)
                 return (any(re.match(r'^(?:tong(?:ngay|thang|cong|ket)?|congngay|congthang|subtotal|grandtotal)(?:\d|$)',
                                      slug(str(v or '')).replace('_', '')) for v in labels)
                         and not any(present(row.get(c)) for c in ('product_id', 'qty', 'unit_price')))
             totals = out.apply(summary, axis=1)
             def annotation(row):
                 cells = [(c, str(v).strip()) for c, v in row.items() if present(v)]
-                return (len(cells) == 1 and cells[0][0] in columns
-                        and columns[cells[0][0]].field in ('order_date', 'order_ts')
-                        and bool(re.match(r'^(?:ghi_chu|chu_thich|note|notes)(?:_|$)', slug(cells[0][1]))))
+                return (len(cells) == 1 and bool(re.match(
+                    r'^(?:ghi_chu|chu_thich|note|notes)(?:_|$)', slug(cells[0][1]))))
             annotations = frame.apply(annotation, axis=1)
             keep = ~(repeated | blank | totals | annotations)
+            # Preserve totals with their explicit scope. A month footer must
+            # never be interpreted as the total of its preceding sale day.
+            dates = out.get('order_date', pd.Series(None,index=out.index,dtype=object)).ffill()
+            if not dates.map(present).all():
+                from .headers import recorded_day
+                missing_dates = ~dates.map(present)
+                recovered = []
+                for row in out.loc[missing_dates].to_dict('records'):
+                    candidates = recorded_day(row)
+                    recovered.append(next(iter(candidates)) if len(candidates)==1 else None)
+                dates.loc[missing_dates] = recovered
+                dates = dates.ffill()
+            for idx in out.index[totals]:
+                labels = [str(v) for v in out.loc[idx].values if present(v) and re.match(
+                    r'^(?:tong|congngay|congthang|subtotal|grandtotal)',slug(str(v)).replace('_',''))]
+                tokens = [slug(v).replace('_','') for v in labels]
+                scope = ('month' if any(v.startswith(('tongthang','congthang')) for v in tokens)
+                         else 'day' if any(v.startswith(('tongngay','congngay')) for v in tokens)
+                         else 'source' if any(v in ('tong','tongcong','grandtotal') for v in tokens)
+                         else 'unknown')
+                if scope == 'unknown' and present(dates.loc[idx]):
+                    stamp = parse_date(dates.loc[idx])
+                    # "Total dd/mm" names a day only when its explicit day
+                    # and month agree with the recorded sale date. No year
+                    # is inferred from today's date or a best-fitting total.
+                    if stamp is not None and any(
+                            int(match[1]) == stamp.day and int(match[2]) == stamp.month
+                            for label in labels for match in re.finditer(
+                                r'(?<!\d)(\d{1,2})/(\d{1,2})(?!\d)',label)):
+                        scope = 'day'
+                for field in ('line_amount','goods_total','payable_total'):
+                    if field in out and present(out.at[idx,field]):
+                        metrics.append(dict(embedded_total=dict(source=source.name,field=field,
+                            date=dates.loc[idx],value=out.at[idx,field],scope=scope,labels=labels)))
             if not keep.all():
                 metrics.append(dict(table=table.name, source=source.name,
                                     excluded_export_rows=int((~keep).sum()),
@@ -569,6 +607,11 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame], *, readme=""
         tables['lines'] = lines.loc[~mask].reset_index(drop=True)
     conflicts = 0
     if 'orders' in tables:
+        # Independently mapped headers and lines can originate from the same
+        # detail column. Aggregate only with raw-column identity AND arithmetic
+        # evidence; ordinary repeated whole-order totals retain first-value logic.
+        from .derive import repair_detail_headers
+        detail_headers = repair_detail_headers(profile, tables)
         tables['orders'], count = _order_headers(tables['orders'])
         conflicts += count
     if 'lines' in tables:
@@ -583,6 +626,8 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame], *, readme=""
             tables['orders'] = derived
     from .money import repair_order_amounts
     repaired_amounts = repair_order_amounts(tables)
+    from .derive import derive_line_amounts
+    amount_provenance = derive_line_amounts(tables['lines'], tables['orders']) if 'lines' in tables else {}
     for role, id_field, name_field in [('lines', 'product_id', 'product_name')]:
         _enrich(tables, role, 'products', id_field, name_field, 'product_id', 'name',
                 dict(product_id='product_id', product_name='name', base_unit='base_unit'))
@@ -633,6 +678,9 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame], *, readme=""
                              for candidate in [unit, re.split(r'\s+\d', unit)[0] if unit else None])
             return None if unresolved else qty
         lines['qty_base'] = lines.apply(base_quantity, axis=1) if len(lines) else pd.Series(dtype=float)
+        amount_provenance['qty_base_available'] = int(lines.qty_base.notna().sum())
+        amount_provenance['qty_base_missing'] = int(lines.qty_base.isna().sum())
+        amount_provenance['qty_base_rule'] = 'recorded; profile base quantities; matching base unit; resolved conversion; undefined units are base (rulebook section 10)'
         if 'line_no' not in lines:
             lines['line_no'] = lines.groupby('order_id', dropna=False).cumcount() + 1
         if 'orders' in tables:
@@ -707,7 +755,10 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame], *, readme=""
             extras = [c for c in frame if c.startswith('x_')]
             frame['extra'] = [{c: r[c] for c in extras if present(r[c])} for r in frame.to_dict('records')]
         # Builder-only join flags and source lineage stay in diagnostics, not user tables.
-    diagnostics = dict(status_layers=tables['orders']['_status_layer'].value_counts().to_dict() if 'orders' in tables else {},
+    diagnostics = dict(derivations=amount_provenance if 'lines' in tables else {},
+                       repaired_detail_headers=detail_headers if 'orders' in tables and 'detail_headers' in locals() else 0,
+                       embedded_totals=[m['embedded_total'] for m in metrics if 'embedded_total' in m],
+                       status_layers=tables['orders']['_status_layer'].value_counts().to_dict() if 'orders' in tables else {},
                        warnings=warnings, parse=metrics, repaired_order_amount_lines=repaired_amounts, duplicate_lines_removed=duplicates, order_conflicts=conflicts,
                        join_coverage={f'{role}->{c[6:]}': dict(total=len(frame), matched=int(frame[c].sum()),
                                       examples=sample(frame.loc[~frame[c], [k for k in frame if not k.startswith('_')]]))

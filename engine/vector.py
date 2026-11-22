@@ -66,15 +66,27 @@ def filtered(df, filters):
         f = f.model_dump() if hasattr(f, 'model_dump') else f
         dim, op = f['dim'], f.get('op', 'eq')
         value = f.get('values') if f.get('values') is not None else f.get('value')
+        from .filtering import filter_value
+        from canon.schema import DATES, NUMBERS
+        value = filter_value(dim, value)
         if df.empty: return df
         if dim not in df: raise Unanswerable(f'Thiếu chiều {dim}')
         col = df[dim]
+        if dim in DATES or dim in ('day','month','week'):
+            col = pd.to_datetime(col, errors='coerce')
+            value = [pd.Timestamp(v) for v in value] if isinstance(value,list) else pd.Timestamp(value)
+        elif dim in NUMBERS or dim in ('hour','weekday'):
+            col = pd.to_numeric(col, errors='coerce')
         if op in ('in', 'not_in'):
             mask = col.isin(value)
             if op == 'not_in': mask = ~mask
         elif op == 'contains': mask = col.fillna('').map(lambda x: value in x)
         else:
-            mask = getattr(col, {'eq':'eq','ne':'ne','gt':'gt','ge':'ge','lt':'lt','le':'le'}[op])(value) & col.notna()
+            try:
+                mask = getattr(col, {'eq':'eq','ne':'ne','gt':'gt','ge':'ge','lt':'lt','le':'le'}[op])(value) & col.notna()
+            except TypeError:
+                from .errors import Abstain
+                raise Abstain('Kiểu dữ liệu không phù hợp phép so sánh', 'invalid_spec')
         df = df.loc[mask]
     return df
 
