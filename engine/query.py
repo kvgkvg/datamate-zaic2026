@@ -86,7 +86,7 @@ class EntityResolver:
             if code is not None:
                 name = name or code
                 choices.setdefault(str(code),(str(name),set()))[1].update([str(code),str(name),*aliases])
-        if dim in ('product','product_id'):
+        if dim in ('product','product_id','product_name'):
             for key,r in s.products.items(): add(key,r.get('name'),r.get('aliases') or [])
         elif dim in ('category','active_ingredient','ingredient'):
             col='active_ingredient' if dim=='ingredient' else dim
@@ -123,7 +123,7 @@ def format_value(value, output_type, kind='qty'):
 
 
 def _label(shop,dim,key):
-    if dim in ('product','product_id'): return shop.product(key).get('name') or key
+    if dim in ('product','product_id','product_name'): return shop.product(key).get('name') or key
     if dim in ('customer','customer_id'):
         for r in shop.tables.get('orders',[]):
             if shop.customer_key(r)==key: return r.get('customer_name') or key
@@ -136,7 +136,11 @@ def _label(shop,dim,key):
 def _group_source(shop,period,spec):
     if spec.measure.startswith(('purchase','supplier','avg_purchase')):
         return [r for r in shop.dated('purchases','date',period) if r.get('status')!='cancelled']
-    if spec.measure=='other_tables': return shop.dated(spec.params['table'],spec.params.get('date_field','date'),period)
+    if spec.measure=='other_tables':
+        if spec.params.get('date_field','date') is None:
+            if period.kind != 'all_data': raise Unanswerable('Bảng không ngày không hỗ trợ lọc kỳ')
+            return shop.require(spec.params['table'])
+        return shop.dated(spec.params['table'],spec.params.get('date_field','date'),period)
     if spec.measure.startswith(('stock','out_of_stock')): return stock_rows(shop,period)
     if spec.measure.startswith(('expiring','nearest_expiry')): return lot_rows(shop,period,n=spec.params.get('n'))
     if spec.measure=='new_members': return shop.dated('customers','registered_date',period)
@@ -153,14 +157,52 @@ def _group_source(shop,period,spec):
 def execute(shop, spec, *, calendar_path=None):
     """Return a Result or a typed failure; entity resolver itself raises Ambiguous."""
     try:
-        q=QuerySpec.model_validate(spec) if isinstance(spec,dict) else spec
-        if q.measure == 'unanswerable': return Unanswerable(q.params.get('reason', 'Thông tin không có trong danh mục'))
+        if isinstance(spec, dict):
+            from .repair import repair_spec
+            spec, _ = repair_spec(spec)
+            q = QuerySpec.model_validate(spec)
+        else: q = spec
+        if q.measure == 'unanswerable':
+            # The model's reason is not evidence. Only an explicit supported
+            # capability probe can independently establish missing data.
+            probe = q.params.get('capability_measure')
+            if probe in REGISTRY:
+                from .capabilities import missing_capabilities
+                missing = missing_capabilities(shop, probe)
+                if missing: return Unanswerable('Thiếu khả năng: '+', '.join(missing))
+            return Abstain('LLM unanswerable chưa được kiểm chứng')
         if q.measure not in REGISTRY: raise Unanswerable(f'Số đo chưa định nghĩa: {q.measure}')
+        if q.output.type == 'percent' and not q.compare_op and REGISTRY[q.measure].output_kind != 'percent':
+            raise Abstain('Phần trăm thiếu phép so sánh hoặc tỉ trọng')
         p=resolve(q.period,shop.as_of,shop.data_start,shop.data_end,calendar_path)
         filters=list(q.filters); resolved=[]
-        for mention in q.entities:
+        params = dict(q.params)
+        mentions = list(q.entities)
+        # Explicit entity arguments are filters, regardless of where a small
+        # model put them. Never evaluate free-form SQL or Python parameters.
+        for source, dim in {'product':'product', 'product_id':'product', 'product_name':'product',
+                            'customer':'customer', 'customer_id':'customer', 'customer_name':'customer',
+                            'category':'category', 'staff':'staff_id', 'staff_id':'staff_id',
+                            'supplier':'supplier'}.items():
+            value = params.pop(source, None)
+            if value is not None:
+                if not isinstance(value, str): raise Abstain('Tham số thực thể không phải chuỗi')
+                if not any(e.dim == dim and e.text == value for e in mentions):
+                    mentions.append(EntityMention(dim=dim, text=value))
+        unsupported_params = {'shop', 'period', 'filters', 'query', 'sql', 'filter',
+                              'tables', 'aggregations', 'aggregate', 'sum', 'order_by',
+                              'sort', 'output_columns', 'group_by', 'min_orders',
+                              'total_customers', 'entities', 'within', 'group',
+                              'compare_to', 'compare_period', 'compare_op',
+                              'unit_conversions', 'stock', 'channels', 'calculation',
+                              'period_before', 'period_after', 'date_range_after'}
+        if params.keys() & unsupported_params or (q.measure != 'other_tables' and isinstance(params.get('table'), dict)):
+            raise Abstain('Tham số không phải QuerySpec có cấu trúc')
+        if q.measure == 'most_popular_item' and q.output.type == 'list' and not q.group_by:
+            params['k'] = q.rank.k if q.rank and q.rank.k else len(shop.products)
+        for mention in mentions:
             candidate=EntityResolver(shop).resolve(mention.dim,mention.text)
-            dim={'ingredient':'active_ingredient','staff':'staff_id'}.get(mention.dim,mention.dim)
+            dim={'ingredient':'active_ingredient','staff':'staff_id','product_name':'product'}.get(mention.dim,mention.dim)
             filters.append(Filter(dim=dim,value=candidate.code)); resolved.append(candidate.__dict__)
         kind=REGISTRY[q.measure].output_kind
         collection_measure = REGISTRY[q.measure].default_aggregation == 'list' and kind == 'name'
@@ -170,18 +212,18 @@ def execute(shop, spec, *, calendar_path=None):
             names = {q.measure, *(q.output.columns[len(q.group_by):] if q.output.type == 'table' else [])}
             if q.rank and q.rank.by: names.add(q.rank.by)
             for name in names:
-                values = fast(name,shop,p,filters,group_by=q.group_by,**q.params)
+                values = fast(name,shop,p,filters,group_by=q.group_by,**params)
                 if values is not UNSUPPORTED: grouped_cache[name] = values
         def compute(ff,name=None):
             name=name or q.measure
             if name in grouped_cache and len(ff) == len(filters)+len(q.group_by):
                 return grouped_cache[name].get(tuple(f.value for f in ff[len(filters):]), 0)
-            a=evaluate(name,shop,p,ff,**q.params)
+            a=evaluate(name,shop,p,ff,**params)
             if not q.compare_op: return a
-            if q.compare_op=='share_of_total': return 100*divide(a,evaluate(name,shop,p,(),**q.params))
+            if q.compare_op=='share_of_total': return 100*divide(a,evaluate(name,shop,p,(),**params))
             cp=resolve(q.compare_period,shop.as_of,shop.data_start,shop.data_end,calendar_path) if q.compare_period else previous(p)
             cp.check_coverage(shop.data_start,shop.data_end)
-            b=evaluate(name,shop,cp,ff,**q.params)
+            b=evaluate(name,shop,cp,ff,**params)
             if q.compare_op=='diff': return a-b
             if q.compare_op=='pct_change': return 100*divide(a-b,b)
             return divide(a,b)
@@ -224,6 +266,9 @@ def execute(shop, spec, *, calendar_path=None):
             elif q.output.type=='string':
                 if not entries: raise Unanswerable('Không có đối tượng phù hợp')
                 value=labels(entries[0])[0]
+            elif q.output.type in ('date','date_month'):
+                if not entries or len(q.group_by) != 1: raise Abstain('Cần một chiều ngày')
+                value = format_value(day(labels(entries[0])[0]), q.output.type)
             elif q.output.type=='boolean': value=bool(entries)
             else:
                 if len(entries)!=1: raise Abstain('Cần kiểu danh sách hoặc bảng cho nhiều nhóm')
@@ -246,10 +291,12 @@ def execute(shop, spec, *, calendar_path=None):
                     value=list(dict.fromkeys(names))
             if q.measure=='nearest_expiry_lot' and isinstance(value,dict):
                 value=value['expiry'] if q.output.type in ('date','date_month') else value.get('lot_id')
-            if kind=='name' and isinstance(value,str):
+            if kind=='name' and isinstance(value,(str,list)):
                 dim={'loyal_customer':'customer','big_spender':'customer','most_cancelling_customer':'customer','most_popular_item':'product','hardest_working_staff':'staff','staff_best_seller':'staff'}.get(q.measure)
-                if dim: value=_label(shop,dim,value)
+                if dim: value=[_label(shop,dim,v) for v in value] if isinstance(value,list) else _label(shop,dim,value)
             if q.output.type in ('date','date_month') and isinstance(value,str): value=day(value)
+            if q.output.type == 'string' and isinstance(value, list) and len(value) == 1:
+                value = value[0]
             value=format_value(value,q.output.type,value_kind)
         if q.output.type=='boolean' and not isinstance(value,bool): raise Abstain('Cần ngưỡng hoặc điều kiện boolean')
         if q.output.type=='string' and not isinstance(value,str): raise Abstain('Kết quả không phải một tên')

@@ -77,7 +77,7 @@ class PipelineTests(unittest.TestCase):
         with patch.object(Path,'open',guarded), redirect_stdout(StringIO()):
             folder = self.pipeline()
             predictions = read(folder/'pred_train.jsonl')
-            self.assertEqual([r['type'] for r in predictions],['number','unanswerable','number'])
+            self.assertEqual([r['type'] for r in predictions],['number','abstain','number'])
             self.assertEqual(predictions[0]['answer'],300)
             self.assertEqual(len(read(folder/'specs.jsonl')),18)
             self.assertEqual(len({r['id'] for r in read(folder/'specs.jsonl')}),18)
@@ -99,7 +99,7 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(len(self.calls),6)
             self.assertEqual(len(read(folder/'exec.jsonl')),18)
             bank = bootstrap(folder,self.data,self.bank)
-            self.assertEqual(len(bank),3)
+            self.assertEqual(len(bank),2)
             self.assertTrue(all(r['split']=='train' for r in bank))
             calib = calibrate(folder,self.data)
             self.assertEqual(calib['split'],'train')

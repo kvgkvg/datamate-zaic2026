@@ -29,7 +29,7 @@ def frame(shop, source):
                 if line.get('order_id') not in order_map: continue
                 product = line.get('product_id') or line.get('product_name')
                 p = shop.product(product)
-                r = {**p, **order_map[line['order_id']], **line}
+                r = {**p, **order_map[line['order_id']], **{k:v for k,v in line.items() if v is not None}}
                 r.update(product=product, product_name=line.get('product_name') or p.get('name'),
                          is_goods=not bool(line.get('is_non_goods')))
                 if r.get('qty_base') is None and r.get('qty') is not None:

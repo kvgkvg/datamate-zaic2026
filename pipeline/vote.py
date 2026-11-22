@@ -14,7 +14,8 @@ def equivalent(left, right):
 def vote(samples, expected=None):
     expected = max(expected or len(samples), len(samples), 1)
     clusters = []
-    for row in samples:
+    for original in samples:
+        row = dict(original, result=original.get('unanswerable_vote', original['result']))
         answer = row['result']
         if row.get('error') or answer['type'] == 'abstain': continue
         for cluster in clusters:
@@ -27,6 +28,8 @@ def vote(samples, expected=None):
     features = dict(vote_share=len(winner)/expected, distinct_answers=len(clusters),
                     executor_errors=sum(bool(s.get('error')) for s in samples),
                     spec_validity=sum(bool(s.get('spec_valid')) for s in samples)/expected,
+                    capability_failed=all(s.get('capability_failed',False) for s in winner) if winner else False,
+                    llm_unanswerable=any(s.get('llm_unanswerable',s.get('measure_kind') == 'unanswerable') for s in winner),
                     missing_samples=max(0,expected-len(samples)), tied=tied,
                     sources=dict(Counter(s.get('source','unknown') for s in samples)),
                     measure_kind=Counter(s.get('measure_kind','unknown') for s in winner).most_common(1)[0][0] if winner else 'unknown',
@@ -42,4 +45,8 @@ def decide(record, calibration=None):
     threshold = calibration.get('thresholds',{}).get(candidate['type'],calibration.get('default_threshold',2/3))
     if features['tied'] or candidate['type']=='abstain' or features['vote_share'] < threshold:
         return {'type':'abstain'}
+    if (candidate['type'] == 'unanswerable' and features.get('llm_unanswerable')
+            and not calibration.get('allow_llm_unanswerable', False)):
+        # Missing-capability results are independently verified by the engine.
+        if not features.get('capability_failed'): return {'type':'abstain'}
     return candidate

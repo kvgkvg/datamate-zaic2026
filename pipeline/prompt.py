@@ -200,7 +200,8 @@ def request_schema(summary):
     schema['properties']['group_by']['items']['enum'] = dims
     # rank.by remains nullable, as in QuerySpec.
     schema['$defs']['Rank']['properties']['by']['anyOf'][0]['enum'] = sorted(set(dims+measures))
-    return schema
+    from engine.repair import required_nullable_schema
+    return required_nullable_schema(schema)
 
 
 def build_messages(question, shop, rulebook, retriever=None, summary=None):
@@ -210,8 +211,15 @@ def build_messages(question, shop, rulebook, retriever=None, summary=None):
     system = ('Chỉ xuất một JSON QuerySpec hợp lệ, không tính đáp án, không viết mã. '
               'CHỈ dùng measure="unanswerable" nếu câu hỏi cần khái niệm ngoài danh mục hoặc '
               'thông tin shop không ghi; nếu không, chọn số đo gần nhất. Engine kiểm tra lại khả năng dữ liệu. '
+              'Nếu thiếu dữ liệu cho số đo đã biết, ghi params.capability_measure để engine kiểm chứng; reason không là bằng chứng. '
               'Khi unanswerable: period={"kind":"all_data"}, params={"reason":"lý do"}. '
               'Giữ tên/mã từ câu hỏi; entities dùng cho tên cần engine phân giải. '
+              'MẪU SO SÁNH (quy tắc chung): “Doanh thu tăng/giảm bao nhiêu %” -> '
+              'measure=revenue, compare_op=pct_change, output.type=percent; '
+              '“Số đơn chênh lệch/hơn kém bao nhiêu” -> measure=order_count, compare_op=diff; '
+              '“Doanh thu nhóm chiếm bao nhiêu %” -> measure=revenue, compare_op=share_of_total. '
+              'So kỳ trước: compare_period=null, engine tự lấy previous(period). '
+              'Không dùng output percent cho một số tiền/số lượng tuyệt đối. '
               'weekday_average_revenue dùng period.kind=weekday với within là kỳ gốc; '
               'weekday 0=thứ Hai. number/percent là số JSON; boolean true/false; '
               'date YYYY-MM-DD hoặc YYYY-MM; list có thứ tự; table={columns,rows}.\n' + catalog +

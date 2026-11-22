@@ -204,7 +204,7 @@ def debt_rows(s,p,f=()):
     result = []
     for r in rows:
         if r.get('payable_total') is None: _missing('payable_total')
-        payments = [x for x in s.tables['payments'] if x.get('order_id') == r['order_id'] and day(x['pay_date']) <= cutoff and x['amount'] > 0]
+        payments = [x for x in s.payments_by_order.get(r['order_id'], []) if day(x['pay_date']) <= cutoff and x['amount'] > 0]
         # Payment ledger is authoritative; paid_at_order is used only when ledger lacks same-day receipts.
         paid = sum(x['amount'] for x in payments)
         if not any(day(x['pay_date']) == day(r['order_date']) for x in payments): paid += r.get('paid_at_order') or 0
@@ -231,7 +231,7 @@ def new_debt(s,p,f=(),**kw):
     for r in orders(s,p,f,True):
         if r['status']=='cancelled' or r.get('payment_method')!='debt' or r.get('is_marketplace'): continue
         if r.get('payable_total') is None: _missing('payable_total')
-        payments=[x['amount'] for x in s.tables['payments'] if x.get('order_id')==r['order_id'] and day(x['pay_date'])==day(r['order_date']) and x['amount']>0]
+        payments=[x['amount'] for x in s.payments_by_order.get(r['order_id'], []) if day(x['pay_date'])==day(r['order_date']) and x['amount']>0]
         result+=max(0,r['payable_total']-(sum(payments) if payments else r.get('paid_at_order') or 0))
     return result
 
@@ -405,7 +405,7 @@ def shift_revenue(s,p,f=(),shift='morning',**kw):
         return revenue(s,replace(p,hours=(6,13) if shift=='morning' else (14,21)),f)
 
 
-def winner(rows,field,value_field=None):
+def winner(rows,field,value_field=None,k=None):
     counts={}
     for r in rows:
         key=r.get(field)
@@ -414,7 +414,8 @@ def winner(rows,field,value_field=None):
         if value_field: counts[key].add(r[value_field])
         else: counts[key]+=1
     if not counts: raise Unanswerable('Không có đối tượng phù hợp')
-    return sorted(counts,key=lambda k:(-len(counts[k]) if value_field else -counts[k],k))[0]
+    ranked = sorted(counts,key=lambda k:(-len(counts[k]) if value_field else -counts[k],k))
+    return ranked[:k] if k is not None else ranked[0]
 
 
 @measure('Giờ bắt đầu khung giờ có nhiều đơn nhất.', ('orders.order_ts',),'count','argmax')
@@ -435,10 +436,10 @@ def loyal_customer(s,p,f=(),**kw): return winner([dict(r,date=day(r['order_date'
 
 @measure('Khách có AOV cao nhất với ít nhất ba đơn.', ('orders','lines'),'name','argmax')
 def big_spender(s,p,f=(),**kw):
-    keys={r['customer'] for r in orders(s,p,f) if r['customer']}; scores={}
-    for key in keys:
-        ff=list(f)+[{'dim':'customer','value':key}]
-        if order_count(s,p,ff)>=3: scores[key]=divide(revenue(s,p,ff),order_count(s,p,ff))
+    from .vector import fast
+    counts = fast('order_count',s,p,f,group_by=['customer'])
+    revenues = fast('revenue',s,p,f,group_by=['customer'])
+    scores = {key[0]: divide(revenues.get(key,0),count) for key,count in counts.items() if count >= 3}
     if not scores: raise Unanswerable('Không khách nào có ít nhất ba đơn')
     return sorted(scores,key=lambda k:(-scores[k],k))[0]
 
@@ -448,7 +449,7 @@ def most_cancelling_customer(s,p,f=(),**kw): return winner([r for r in orders(s,
 
 
 @measure('Mặt hàng có trong nhiều đơn hợp lệ nhất.', ('lines',),'name','argmax')
-def most_popular_item(s,p,f=(),**kw): return winner(sales(s,p,f,True),'product','order_id')
+def most_popular_item(s,p,f=(),k=None,**kw): return winner(sales(s,p,f,True),'product','order_id',k=k)
 
 
 @measure('Nhân viên có nhiều ngày làm, mọi trạng thái đơn.', ('orders',),'name','argmax')
@@ -469,8 +470,12 @@ def staff_best_seller(s,p,f=(),**kw):
 
 @measure('Truy cập bảng ngành có thật; lọc, nhóm và tổng hợp theo cột khai báo.', (), 'qty','sum')
 def other_tables(s,p,f=(),table=None,field=None,date_field='date',aggregation='sum',**kw):
-    if not table or not table.startswith('other_'): raise Unanswerable('Cần tên bảng other_*')
-    rows=select(s.dated(table,date_field,p),f)
+    if not isinstance(table, str) or not table.startswith(('other_', 'other:')):
+        raise Unanswerable('Cần tên bảng other_*')
+    if date_field is None:
+        if p.kind != 'all_data': raise Unanswerable('Bảng không ngày không hỗ trợ lọc kỳ')
+        rows = select(s.require(table), f)
+    else: rows=select(s.dated(table,date_field,p),f)
     if aggregation=='count': return len(rows)
     if field is None: raise Unanswerable('Cần cột số đo')
     if aggregation=='distinct': return len({r[field] for r in rows})

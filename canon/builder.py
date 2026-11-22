@@ -490,6 +490,12 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame]):
                     warnings.append(dict(table=table.name, kind='missing_order_id', rows=int(missing.sum())))
                     frame = frame.loc[~missing].copy()
             rules = profile.rules.get(table.name)
+            if table.role in ('sales', 'lines', 'orders') and 'order_date' not in frame:
+                from .headers import recorded_day
+                def sale_day(row):
+                    dates = recorded_day(row)
+                    return next(iter(dates)) if len(dates) == 1 else None
+                frame['order_date'] = [sale_day(row) for row in frame.to_dict('records')]
             if table.role in ('sales', 'lines'):
                 # Rulebook section 8: headers belong to the whole order, even
                 # when the export repeats its id or Stage C omitted fill_down.
@@ -663,6 +669,11 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame]):
                        join_coverage={f'{role}->{c[6:]}': dict(total=len(frame), matched=int(frame[c].sum()),
                                       examples=sample(frame.loc[~frame[c], [k for k in frame if not k.startswith('_')]]))
                                       for role, frame in tables.items() for c in frame if c.startswith('_join_')})
+    from .attributes import enrich_products
+    catalogues = {role: frame.where(frame.notna(), None).to_dict('records')
+                  for role, frame in tables.items() if role == 'products' or role.startswith('other:')}
+    products = enrich_products(catalogues)
+    if products: tables['products'] = pd.DataFrame(products)
     clean = {role: frame.drop(columns=[c for c in frame if c.startswith('_')]) for role, frame in tables.items()}
     return clean, diagnostics
 

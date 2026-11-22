@@ -1,10 +1,8 @@
 """Cloud pipeline: python -m pipeline.run --split train --stage all --n 6."""
 import argparse
 import asyncio
-from concurrent.futures import ProcessPoolExecutor, as_completed
 import hashlib
 import json
-import multiprocessing
 from pathlib import Path
 import time
 from collections import defaultdict
@@ -12,6 +10,7 @@ from collections import defaultdict
 from engine import Shop, QuerySpec, execute, Result
 from engine.core import day
 from engine.measures import REGISTRY
+from engine.repair import parse_sample
 from llm.remote_runner import run_batch
 from scripts.common import ROOT, DATA_ROOT
 from .common import read, write, append, repair
@@ -56,10 +55,11 @@ def used_confidence(shop, spec):
     return min(values, default=0.5), used
 
 
-def execute_shop(task):
+def execute_shop(task, *, shop=None):
     shop_id, samples, questions, canon_dir, profile_dir, calendar = task
     try:
-        shop = load_shop(canon_dir,shop_id,profile_dir,max(q['as_of_date'] for q in questions.values()))
+        if shop is None:
+            shop = load_shop(canon_dir,shop_id,profile_dir,max(q['as_of_date'] for q in questions.values()))
         load_error = None
     except Exception as exc:
         shop = None; load_error = f'{type(exc).__name__}: {exc}'
@@ -69,19 +69,26 @@ def execute_shop(task):
                       spec_valid=False, entity_confidence=0, profile_confidence=0.5, measure_kind='unknown')
         try:
             if load_error: raise RuntimeError(load_error)
-            if row.get('error'): raise ValueError(row['error'])
-            spec = QuerySpec.model_validate(row['spec'])
+            spec, repairs = parse_sample(row)
+            result['repairs'] = repairs
+            result['repair_count'] = len(repairs)
+            result['spec'] = spec.model_dump(mode='json')
             if spec.measure != 'unanswerable' and spec.measure not in REGISTRY: raise ValueError('Unknown measure')
             result['spec_valid'] = True
+            result['llm_unanswerable'] = spec.measure == 'unanswerable'
             shop.as_of = day(questions[row['question_id']]['as_of_date'])
             answer = execute(shop,spec,calendar_path=calendar)
             result['result'] = answer.to_dict()
+            result['capability_failed'] = (spec.measure == 'unanswerable' and answer.type == 'unanswerable') if not isinstance(answer, Result) else False
             result['measure_kind'] = REGISTRY[spec.measure].output_kind if spec.measure in REGISTRY else 'unanswerable'
             result['profile_confidence'],result['used_fields'] = used_confidence(shop,spec)
             if isinstance(answer, Result):
                 result['evidence'] = answer.evidence
                 result['entity_confidence'] = min((e['score']/100 for e in answer.evidence['entities']), default=1)
-            elif answer.type == 'abstain': result['error'] = f'{type(answer).__name__}: {answer}'
+            elif answer.type == 'abstain':
+                if spec.measure == 'unanswerable':
+                    result['unanswerable_vote'] = {'type':'unanswerable', 'reason':spec.params.get('reason','LLM vote')}
+                else: result['error'] = f'{type(answer).__name__}: {answer}'
         except Exception as exc:
             result.update(result={'type':'abstain'},error=f'{type(exc).__name__}: {exc}')
         output.append(result)
@@ -89,7 +96,8 @@ def execute_shop(task):
 
 
 def execution_stage(folder, questions, canon_dir, profile_dir, calendar, workers=4):
-    workers = min(16,max(1,workers))
+    # Keep the workers argument for CLI compatibility; the 14 GB budget permits
+    # one resident shop. Each question still runs in a killable child process.
     specs = read(Path(folder)/'specs.jsonl')
     existing = repair(Path(folder)/'exec.jsonl')
     seen = {r['id'] for r in existing}
@@ -100,19 +108,10 @@ def execution_stage(folder, questions, canon_dir, profile_dir, calendar, workers
               str(canon_dir),str(profile_dir),str(calendar)) for shop,rows in sorted(grouped.items())]
     started = time.monotonic(); completed = 0
     progress(folder,'exec',0,len(tasks),started)
-    if workers == 1:
-        results = map(execute_shop,tasks)
-        for rows in results:
-            for row in rows: append(Path(folder)/'exec.jsonl',row)
-            completed += 1; progress(folder,'exec',completed,len(tasks),started)
-    elif tasks:
-        with ProcessPoolExecutor(max_workers=min(workers,len(tasks)),mp_context=multiprocessing.get_context('spawn')) as pool:
-            # Each task owns one shop; release it before accepting another task.
-            futures = [pool.submit(execute_shop,task) for task in tasks]
-            for future in as_completed(futures):
-                rows = future.result()
-                for row in rows: append(Path(folder)/'exec.jsonl',row)
-                completed += 1; progress(folder,'exec',completed,len(tasks),started)
+    from .execution import isolated_shop
+    for task in tasks:
+        for row in isolated_shop(task): append(Path(folder)/'exec.jsonl',row)
+        completed += 1; progress(folder,'exec',completed,len(tasks),started)
     if not (Path(folder)/'exec.jsonl').exists(): write(Path(folder)/'exec.jsonl',[])
 
 
@@ -170,7 +169,9 @@ async def generate(folder, questions, rulebook, canon_dir, profile_dir, bank, n,
             row = dict(id=json.dumps([request['question_id'],model,sample_index]),
                        question_id=request['question_id'],source=model,sample=sample_index,
                        temperature=request['temperature'],content=text)
-            try: row['spec'] = QuerySpec.model_validate_json(text).model_dump(mode='json')
+            try:
+                spec, repairs = parse_sample(row)
+                row.update(spec=spec.model_dump(mode='json'), repairs=repairs, repair_count=len(repairs))
             except Exception as exc: row['error'] = f'{type(exc).__name__}: {exc}'
             specs.append(row)
     write(Path(folder)/'specs.jsonl',specs)

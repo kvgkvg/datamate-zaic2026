@@ -57,7 +57,7 @@ class PromptTests(unittest.TestCase):
         self.assertIn('product', dims)
         self.assertIn('customer', dims)
         self.assertNotIn('supplier', dims)
-        self.assertEqual(schema['properties']['group_by']['items']['enum'], dims)
+        self.assertEqual(schema['properties']['group_by']['anyOf'][0]['items']['enum'], dims)
         rank = schema['$defs']['Rank']['properties']['by']['anyOf']
         self.assertIn('revenue', rank[0]['enum'])
         self.assertIn('product', rank[0]['enum'])

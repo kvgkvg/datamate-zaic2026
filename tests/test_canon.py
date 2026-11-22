@@ -565,6 +565,12 @@ class CanonTests(unittest.TestCase):
         next(t for t in profile.tables if t.name == 'items').sources[0].header_row = 2
         tables, diagnostics = build(profile, frames)
         self.assertEqual(len(tables['lines']), 2)
+        # Emulate a no-Arrow environment without retaining Arrow-backed
+        # pandas 3 string arrays that cannot be pickled while Arrow is hidden.
+        tables = {role: frame.astype(object) for role, frame in tables.items()}
+        for frame in tables.values():
+            frame.columns = frame.columns.astype(object)
+            frame.index = frame.index.astype(object)
         with patch.dict(sys.modules, {'pyarrow': None}):
             manifest = save_tables(tables, diagnostics, profile, self.root / 'pickle')
         self.assertTrue(all(name.endswith('.pkl') for name in manifest['tables'].values()))

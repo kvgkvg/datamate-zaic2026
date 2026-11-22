@@ -31,6 +31,8 @@ class Shop:
     def __init__(self, tables, as_of=None, *, data_start=None, data_end=None, metadata=None):
         self.tables = {k: records(v) for k, v in tables.items()}
         self.metadata = metadata or {}
+        from canon.headers import restore_order_dates
+        restore_order_dates(self.tables)
         dates = []
         for rows in self.tables.values():
             for r in rows:
@@ -41,10 +43,38 @@ class Shop:
         self.as_of = day(as_of) or self.data_end
         if self.as_of is None: raise Unanswerable('Không có ngày dữ liệu')
         self.has_customer_codes = any(r.get('customer_id') for t in ('orders', 'customers') for r in self.tables.get(t, []))
-        self.products = {str(r.get('product_id') or r.get('name')): r for r in self.tables.get('products', [])}
+        from canon.attributes import enrich_products
+        products = enrich_products(self.tables)
+        if products: self.tables['products'] = products
+        self.products = {str(r.get('product_id') or r.get('name')): r for r in products}
+        # Some exports have only sale lines. Their recorded names/codes still
+        # form an entity catalogue; no price/category is inferred from names.
+        for r in self.tables.get('lines', []):
+            key = str(r.get('product_id') or r.get('product_name') or '')
+            if not key or r.get('is_non_goods'): continue
+            product = self.products.setdefault(key, dict(product_id=r.get('product_id'), name=r.get('product_name')))
+            for field in ('name', 'base_unit', 'category', 'brand', 'size', 'active_ingredient'):
+                value = r.get('product_name') if field == 'name' else r.get(field)
+                if product.get(field) is None and value is not None: product[field] = value
+        base_units = {}
+        for row in self.tables.get('lines', []):
+            key = str(row.get('product_id') or row.get('product_name') or '')
+            if row.get('unit') and row.get('qty') and row.get('qty_base') == row.get('qty'):
+                base_units.setdefault(key, set()).add(row['unit'])
+        for key, units in base_units.items():
+            if key in self.products and self.products[key].get('base_unit') is None and len(units) == 1:
+                self.products[key]['base_unit'] = next(iter(units))
         self._products_by_name = {}
         for product in self.products.values():
-            self._products_by_name.setdefault(product.get('name'), product)
+            self._products_by_name.setdefault(identity(product.get('name')), product)
+        self._factors = {}
+        for row in self.tables.get('unit_conversions', []):
+            if row.get('product') is None or row.get('unit') is None: continue
+            key = ('*' if row.get('product') == '*' else identity(row.get('product')), identity(row.get('unit')))
+            self._factors.setdefault(key, set()).add(row.get('factor_to_base'))
+        self.payments_by_order = {}
+        for row in self.tables.get('payments', []):
+            self.payments_by_order.setdefault(row.get('order_id'), []).append(row)
         self.order_map = {r['order_id']: r for r in self.tables.get('orders', [])}
 
     @classmethod
@@ -89,15 +119,22 @@ class Shop:
 
     def product(self, key):
         if str(key) in self.products: return self.products[str(key)]
-        return self._products_by_name.get(key, {})
+        return self._products_by_name.get(identity(key), {})
 
     def factor(self, product, unit):
         p = self.product(product)
-        if unit is not None and unit == p.get('base_unit'): return 1
-        for r in self.tables.get('unit_conversions', []):
-            if r.get('product') in (product, p.get('name')) and r.get('unit') == unit:
-                if r.get('factor_to_base') is not None: return r['factor_to_base']
-        raise Unanswerable('Thiếu hệ số quy đổi đơn vị')
+        if unit is None: raise Unanswerable('Thiếu đơn vị bán')
+        if identity(unit) == identity(p.get('base_unit')): return 1
+        keys = {identity(product), identity(p.get('name')), identity(p.get('product_id'))} - {''}
+        values = set().union(*(self._factors.get((key, identity(unit)), set()) for key in keys))
+        if not values: values = self._factors.get(('*', identity(unit)), set())
+        if values:
+            if len(values) == 1 and next(iter(values)) is not None and next(iter(values)) > 0:
+                return next(iter(values))
+            raise Unanswerable('Hệ số quy đổi không xác định')
+        # Rulebook §10, unless an explicit catalogue unit contradicts it.
+        if p.get('base_unit') is not None: raise Unanswerable('Thiếu hệ số quy đổi đơn vị')
+        return 1
 
     def all_orders(self, period):
         rows = self.require('orders', 'order_date')
@@ -125,7 +162,7 @@ class Shop:
         for line in rows:
             if line.get('order_id') not in orders: continue
             p = self.product(line.get('product_id') or line.get('product_name'))
-            r = {**p, **orders[line['order_id']], **line}
+            r = {**p, **orders[line['order_id']], **{k:v for k,v in line.items() if v is not None}}
             r['product'] = line.get('product_id') or line.get('product_name')
             r['product_name'] = line.get('product_name') or p.get('name')
             r['is_goods'] = not bool(line.get('is_non_goods'))
