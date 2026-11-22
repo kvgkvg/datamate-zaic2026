@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Rebuild a fresh marimo cloud sandbox for DataMate in one go.
+
+Env: MARIMO_URL, MARIMO_TOKEN (new sandbox), GH_TOKEN (read access to the private repo).
+Usage (from datamate/):
+  python scripts/cloud_bootstrap.py setup     # vllm + models + code + start server (detached)
+  python scripts/cloud_bootstrap.py data      # push train/ and public_test/ (slow uplink, ~1 h)
+  python scripts/cloud_bootstrap.py artifacts # push local profiler/inventory artifacts (small)
+  python scripts/cloud_bootstrap.py status
+Nothing secret is written to disk on the cloud: the GitHub token is passed via env to one
+git command and the remote URL is reset afterwards.
+"""
+import os, sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from scripts import cloud  # noqa: E402
+
+W = "/marimo/work"
+REPO = "https://github.com/kvgkvg/datamate-zaic2026.git"
+MODELS = ["Qwen/Qwen3-14B", "Qwen/Qwen3-8B"]
+
+START_VLLM = f"""#!/bin/bash
+cd {W}
+export VLLM_USE_FLASHINFER_SAMPLER=0
+until [ -f {W}/models/.done_Qwen3-14B ]; do sleep 20; done
+exec vllm serve {W}/models/Qwen3-14B --served-model-name qwen3-14b --port 8000 \\
+  --max-model-len 32768 --gpu-memory-utilization 0.90 --enable-prefix-caching \\
+  --max-num-seqs 128 --reasoning-parser qwen3 > {W}/vllm_server.log 2>&1
+"""
+
+SETUP = f"""#!/bin/bash
+set -x
+mkdir -p {W}/models {W}/zaic
+cd {W}
+uv pip install --system vllm rapidfuzz unidecode pyarrow rank_bm25 hf_transfer huggingface_hub > {W}/setup_pip.log 2>&1
+echo PIP_DONE >> {W}/setup_pip.log
+export HF_HUB_ENABLE_HF_TRANSFER=1
+for m in {' '.join(MODELS)}; do
+  b=$(basename $m); hf download $m --local-dir models/$b >> {W}/dl.log 2>&1 && touch models/.done_$b
+done
+"""
+
+
+def launch(script_name, body):
+    cloud.run(f"""import subprocess
+open({W + '/' + script_name!r},'w').write({body!r})
+subprocess.Popen(['setsid','nohup','bash',{W + '/' + script_name!r}],stdout=subprocess.DEVNULL,
+                 stderr=subprocess.DEVNULL,stdin=subprocess.DEVNULL,start_new_session=True)
+print('launched', {script_name!r})""")
+
+
+def setup():
+    gh = os.environ["GH_TOKEN"]
+    cloud.run(f"""import subprocess,os
+os.makedirs({W + '/zaic'!r},exist_ok=True)
+env=dict(os.environ,GHT={gh!r},GIT_TERMINAL_PROMPT='0')
+open('/tmp/ap.sh','w').write('#!/bin/sh\\ncase "$1" in Username*) echo x-access-token;; *) echo "$GHT";; esac\\n')
+os.chmod('/tmp/ap.sh',0o700); env['GIT_ASKPASS']='/tmp/ap.sh'
+d={W + '/zaic/datamate'!r}
+cmd=['git','-C',d,'pull','-q'] if os.path.isdir(d+'/.git') else ['git','clone','-q',{REPO!r},d]
+r=subprocess.run(cmd,env=env,capture_output=True,text=True); os.remove('/tmp/ap.sh')
+print('git', r.returncode, r.stderr[-300:])""")
+    launch("setup.sh", SETUP)
+    launch("start_vllm.sh", START_VLLM)
+
+
+def data():
+    root = Path(__file__).resolve().parents[2]
+    for name in ("public_test", "train"):
+        cloud.push(str(root / name), f"{W}/zaic")
+    cloud.push(str(root / "tools"), f"{W}/zaic")
+
+
+def artifacts():
+    here = Path(__file__).resolve().parents[1] / "artifacts"
+    for sub in ("inventory", "profiles", "profiler"):
+        if (here / sub).exists():
+            cloud.push(str(here / sub), f"{W}/zaic/datamate/artifacts")
+
+
+def status():
+    cloud.sh(f"tail -n 2 {W}/setup_pip.log; ls {W}/models; tail -c 300 {W}/dl.log; "
+             f"curl -s localhost:8000/v1/models | head -c 80; echo; ls {W}/zaic; free -g | head -2; "
+             f"nvidia-smi --query-gpu=name,memory.used --format=csv,noheader")
+
+
+if __name__ == "__main__":
+    {"setup": setup, "data": data, "artifacts": artifacts, "status": status}[sys.argv[1]]()
