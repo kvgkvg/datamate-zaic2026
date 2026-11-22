@@ -154,6 +154,7 @@ def execute(shop, spec, *, calendar_path=None):
     """Return a Result or a typed failure; entity resolver itself raises Ambiguous."""
     try:
         q=QuerySpec.model_validate(spec) if isinstance(spec,dict) else spec
+        if q.measure == 'unanswerable': return Unanswerable(q.params.get('reason', 'Thông tin không có trong danh mục'))
         if q.measure not in REGISTRY: raise Unanswerable(f'Số đo chưa định nghĩa: {q.measure}')
         p=resolve(q.period,shop.as_of,shop.data_start,shop.data_end,calendar_path)
         filters=list(q.filters); resolved=[]
@@ -163,8 +164,18 @@ def execute(shop, spec, *, calendar_path=None):
             filters.append(Filter(dim=dim,value=candidate.code)); resolved.append(candidate.__dict__)
         kind=REGISTRY[q.measure].output_kind
         collection_measure = REGISTRY[q.measure].default_aggregation == 'list' and kind == 'name'
+        grouped_cache = {}
+        if q.group_by and not q.compare_op and not collection_measure:
+            from .vector import fast, UNSUPPORTED
+            names = {q.measure, *(q.output.columns[len(q.group_by):] if q.output.type == 'table' else [])}
+            if q.rank and q.rank.by: names.add(q.rank.by)
+            for name in names:
+                values = fast(name,shop,p,filters,group_by=q.group_by,**q.params)
+                if values is not UNSUPPORTED: grouped_cache[name] = values
         def compute(ff,name=None):
             name=name or q.measure
+            if name in grouped_cache and len(ff) == len(filters)+len(q.group_by):
+                return grouped_cache[name].get(tuple(f.value for f in ff[len(filters):]), 0)
             a=evaluate(name,shop,p,ff,**q.params)
             if not q.compare_op: return a
             if q.compare_op=='share_of_total': return 100*divide(a,evaluate(name,shop,p,(),**q.params))
@@ -176,7 +187,10 @@ def execute(shop, spec, *, calendar_path=None):
             return divide(a,b)
         value_kind='percent' if q.compare_op in ('pct_change','share_of_total') else 'qty' if q.compare_op=='ratio' else kind
         if q.group_by:
-            rows=select(_group_source(shop,p,q),filters)
+            if q.measure in grouped_cache:
+                rows = [dict(zip(q.group_by,g)) for g in grouped_cache[q.measure]]
+            else:
+                rows=select(_group_source(shop,p,q),filters)
             if any(dim in ('product','product_id','product_name') for dim in q.group_by): rows=[r for r in rows if r.get('is_goods',True)]
             if rows and any(all(dim not in r for r in rows) for dim in q.group_by): raise Unanswerable('Thiếu chiều nhóm')
             groups={tuple(r.get(dim) for dim in q.group_by) for r in rows}

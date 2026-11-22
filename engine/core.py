@@ -42,6 +42,9 @@ class Shop:
         if self.as_of is None: raise Unanswerable('Không có ngày dữ liệu')
         self.has_customer_codes = any(r.get('customer_id') for t in ('orders', 'customers') for r in self.tables.get(t, []))
         self.products = {str(r.get('product_id') or r.get('name')): r for r in self.tables.get('products', [])}
+        self._products_by_name = {}
+        for product in self.products.values():
+            self._products_by_name.setdefault(product.get('name'), product)
         self.order_map = {r['order_id']: r for r in self.tables.get('orders', [])}
 
     @classmethod
@@ -58,7 +61,16 @@ class Shop:
             for c in manifest.get('json_columns', {}).get(role, []):
                 table[c] = table[c].map(lambda v: json.loads(v) if isinstance(v, str) else v)
             tables[role] = table
-        return cls(tables, as_of, metadata=manifest)
+        shop = cls(tables, as_of, metadata=manifest)
+        # Pay join/conversion cost once on load, before serving repeated queries.
+        from .vector import frame
+        if 'orders' in shop.tables:
+            try:
+                frame(shop, 'orders')
+                if 'lines' in shop.tables: frame(shop, 'lines')
+            except Unanswerable:
+                pass  # Missing capabilities remain typed query failures.
+        return shop
 
     def require(self, table, *fields):
         if table not in self.tables: raise Unanswerable(f'Thiếu bảng {table}')
@@ -77,7 +89,7 @@ class Shop:
 
     def product(self, key):
         if str(key) in self.products: return self.products[str(key)]
-        return next((p for p in self.products.values() if p.get('name') == key), {})
+        return self._products_by_name.get(key, {})
 
     def factor(self, product, unit):
         p = self.product(product)

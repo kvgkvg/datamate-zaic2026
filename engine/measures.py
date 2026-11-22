@@ -3,7 +3,7 @@
 Functions accept canonical dimension filters; they never inspect question text.
 """
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from .core import day
@@ -67,7 +67,9 @@ def evaluate(name, shop, period, filters=(), **params):
         rows = shop.require(table)
         if field and rows and not any(r.get(field) is not None for r in rows):
             raise Unanswerable(f'Thiếu {table}.{field}')
-    return m.function(shop, period, filters, **params)
+    from .vector import fast, UNSUPPORTED
+    value = fast(name, shop, period, filters, **params)
+    return m.function(shop, period, filters, **params) if value is UNSUPPORTED else value
 
 
 def sales(s, p, f=(), goods=False, all_status=False):
@@ -88,11 +90,15 @@ def orders(s, p, f=(), all_status=False):
 
 
 @measure('Doanh thu thành tiền dòng, gồm phí phục vụ; bỏ huỷ và trả.', ('orders', 'lines'))
-def revenue(s, p, f=(), **kw): return total(sales(s, p, f), 'line_amount')
+def revenue(s, p, f=(), **kw):
+    from .vector import fast
+    return fast('revenue',s,p,f)
 
 
 @measure('Số đơn không huỷ, không trả.', ('orders',), 'count', 'count')
-def order_count(s, p, f=(), **kw): return len(orders(s, p, f))
+def order_count(s, p, f=(), **kw):
+    from .vector import fast
+    return fast('order_count',s,p,f)
 
 
 @measure('Số đơn huỷ theo ngày đặt.', ('orders',), 'count', 'count')
@@ -396,8 +402,7 @@ def delivery_batches(s,p,f=(),**kw): return len(select(s.dated('deliveries','del
 
 @measure('Doanh thu theo giờ tạo đơn trong ca.', ('orders.order_ts','lines'))
 def shift_revenue(s,p,f=(),shift='morning',**kw):
-    from dataclasses import replace
-    return revenue(s,replace(p,hours=(6,13) if shift=='morning' else (14,21)),f)
+        return revenue(s,replace(p,hours=(6,13) if shift=='morning' else (14,21)),f)
 
 
 def winner(rows,field,value_field=None):
@@ -479,7 +484,10 @@ def new_members(s,p,f=(),**kw): return len(select(s.dated('customers','registere
 
 
 @measure('Trung bình mỗi thứ trong kỳ, gồm ngày không bán.', ('orders','lines'),'money','average')
-def weekday_average_revenue(s,p,f=(),**kw): return divide(revenue(s,p,f),p.days)
+def weekday_average_revenue(s,p,f=(),weekday=None,**kw):
+    # Count calendar occurrences, including dates with no sales, through as_of.
+    p = replace(p, end=min(p.end, s.as_of), weekday=p.weekday if weekday is None else weekday)
+    return divide(evaluate('revenue',s,p,f),p.days)
 
 
 # Named semantic aliases share one implementation and retain independent catalog entries.
