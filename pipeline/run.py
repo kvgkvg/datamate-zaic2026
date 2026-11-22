@@ -205,8 +205,8 @@ def run(split='train', stage='all', n=6, run_dir=None, data_root=DATA_ROOT, cano
     source = data_root/('train' if split=='train' else 'public_test')
     questions = {q['id']:q for q in read(source/'questions.jsonl')}
     if limit:  # deterministic subset by id hash (for experiments)
-        import hashlib
-        keep = sorted(questions, key=lambda i: hashlib.md5(i.encode()).hexdigest())[:int(limit)]
+        import hashlib as _h
+        keep = sorted(questions, key=lambda i: _h.md5(i.encode()).hexdigest())[:int(limit)]
         questions = {i: questions[i] for i in keep}
     if not questions: raise ValueError('No questions')
     rulebook = (source/'rulebook.md').read_text(encoding='utf-8-sig')
