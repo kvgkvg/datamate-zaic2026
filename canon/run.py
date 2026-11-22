@@ -133,7 +133,7 @@ def main(argv=None):
                 print('No failing shops; no repair batch needed.')
                 return
             print(json.dumps(batch.run_cloud_batch(requests_path, responses_path,
-                             f'{args.remote_dir}/{args.stage}', args.concurrency), indent=2))
+                             f'{args.remote_dir}/{directory.name}_{int(__import__("time").time())}', args.concurrency), indent=2))
         else:
             print(f'Prepared {requests_path}; upload directory: {directory / "batch"}')
 
