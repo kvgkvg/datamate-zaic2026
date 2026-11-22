@@ -12,18 +12,28 @@ def read(path):
     return [json.loads(line) for line in path.read_text(encoding='utf-8-sig').splitlines() if line.strip()]
 
 
+def _jsonable(o):
+    """Fallback for pandas/numpy/date objects that leak into results."""
+    import datetime as _dt
+    if hasattr(o, 'isoformat'):
+        return o.date().isoformat() if hasattr(o, 'date') and getattr(o, 'hour', 0) == 0 and getattr(o, 'minute', 0) == 0 and not isinstance(o, _dt.date.__class__) and type(o).__name__ in ('Timestamp', 'datetime') else o.isoformat()
+    if hasattr(o, 'item'):
+        return o.item()
+    raise TypeError(f'Object of type {type(o).__name__} is not JSON serializable')
+
+
 def write(path, rows):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(path.suffix + '.tmp')
     with temp.open('w', encoding='utf-8') as stream:
-        for row in rows: stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n')
+        for row in rows: stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False, default=_jsonable) + '\n')
     temp.replace(path)
 
 
 def append(path, row):
     with Path(path).open('a', encoding='utf-8') as stream:
-        stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n')
+        stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False, default=_jsonable) + '\n')
         stream.flush()
 
 

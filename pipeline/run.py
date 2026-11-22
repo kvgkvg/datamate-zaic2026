@@ -238,9 +238,12 @@ def run(split='train', stage='all', n=6, run_dir=None, data_root=DATA_ROOT, cano
     if bank.exists(): digest.update(bank.read_bytes())
     meta = dict(split=split,n=n,model=model,max_tokens=max_tokens,base_url=base_url,input_hash=digest.hexdigest())
     meta_path = folder/'run.json'
-    if meta_path.exists() and json.loads(meta_path.read_text()) != meta:
+    if stage in ('gen','all') and meta_path.exists() and json.loads(meta_path.read_text()) != meta:
         raise ValueError('Run inputs changed; use a new --run-dir')
-    meta_path.write_text(json.dumps(meta,indent=2)+'\n')
+    if stage in ('gen','all') or not meta_path.exists():
+        meta_path.write_text(json.dumps(meta,indent=2)+'\n')
+    else:  # exec/vote may replay stored specs with newer engine code; record it
+        (folder/'replay.json').write_text(json.dumps(meta,indent=2)+'\n')
     if stage in ('gen','all'):
         asyncio.run(generate(folder,questions,rulebook,canon_dir,profile_dir,bank,n,model,
                              concurrency,max_tokens,base_url,complete))
