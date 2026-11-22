@@ -63,6 +63,38 @@ def _column_key(column):
     return ' '.join(unicodedata.normalize('NFKC', column).split()).casefold()
 
 
+def _source_key(name):
+    name = unicodedata.normalize('NFKD', _column_key(name)).replace('đ', 'd')
+    return ''.join(c for c in name if not unicodedata.combining(c))
+
+
+def _mapping_sample(sample, request, source_name):
+    """Resolve a single-source answer and align headers before voting."""
+    members = request.get('source_groups', {}).get(source_name, {})
+    aliases = {_source_key(name) for name in [source_name, *members]}
+    returned = sample['columns']
+    candidates = [columns for name, columns in returned.items() if _source_key(name) in aliases]
+    if not candidates and len(returned) == 1:
+        # The request itself is authoritative: it asks about exactly one source.
+        candidates = list(returned.values())
+    if not candidates:
+        raise ValueError('B has no unambiguous source mapping')
+    context = json.loads(request['messages'][1]['content'])
+    headers = context['source']['columns']
+    aligned = []
+    for columns in candidates:
+        if set(columns) == set(headers):
+            aligned.append(columns)
+            continue
+        normalized = {_column_key(c): hint for c, hint in columns.items()}
+        if len(normalized) != len(columns) or set(normalized) != {_column_key(c) for c in headers}:
+            raise ValueError('B must map every source column')
+        aligned.append({c: normalized[_column_key(c)] for c in headers})
+    if any(columns != aligned[0] for columns in aligned[1:]):
+        raise ValueError('B has conflicting member mappings')
+    return dict(columns={source_name: aligned[0]})
+
+
 def source_groups(sources):
     """Stable shop-local groups; ambiguous normalized headers stay separate."""
     buckets = {}
@@ -130,6 +162,7 @@ def prepare_stage(stage, inventories, profiles, directory, *, frames=None, repor
     """One upload batch per stage across all shops. C includes independent C/D/E calls."""
     records = []
     for shop, inventory in inventories.items():
+        shop_frames = frames(shop) if callable(frames) else (frames or {}).get(shop)
         profile = profiles.get(shop, Profile(shop=shop))
         readme = inventory['readme']
         context = dict(readme=readme)
@@ -146,9 +179,9 @@ def prepare_stage(stage, inventories, profiles, directory, *, frames=None, repor
                 for source in table.sources:
                     metadata = next(s for s in inventory['sources'] if s['name'] == source.name)
                     # Header overrides need their corrected columns, not stale detected headers.
-                    if frames and shop in frames:
+                    if shop_frames is not None:
                         from canon.builder import _source_frame
-                        corrected = _source_frame(frames[shop][source.name], source)
+                        corrected = _source_frame(shop_frames[source.name], source)
                         if list(corrected.columns) != metadata['columns']:
                             from scripts.inventory import guess_kind
                             stats = {}
@@ -179,7 +212,7 @@ def prepare_stage(stage, inventories, profiles, directory, *, frames=None, repor
                     raise ValueError(f'{shop}: collect B before C')
                 records += list(requests_for(shop, 'C', table.name,
                                             dict(context, table=table.model_dump(), mapping=profile.mappings[table.name].model_dump(),
-                                                 values=_values_context(profile, table, inventory, frames[shop]))))
+                                                 values=_values_context(profile, table, inventory, shop_frames))))
             unit_tables = [t for t in profile.tables if t.role == 'unit_conversions']
             unit_context = dict(context, tables=[dict(name=t.name, role=t.role) for t in profile.tables],
                                 unit_mappings={t.name: profile.mappings[t.name].model_dump() for t in unit_tables})
@@ -201,6 +234,7 @@ def prepare_stage(stage, inventories, profiles, directory, *, frames=None, repor
                             units=profile.units.model_dump(), date_range=profile.date_range.model_dump())))
         else:
             raise ValueError(stage)
+        del shop_frames
     folder = Path(directory)
     folder.mkdir(parents=True, exist_ok=True)
     requests_path = folder / 'requests.jsonl'
@@ -321,12 +355,14 @@ def collect_stage(requests_path, responses_path, profiles, inventories):
     for request_id, request in requests.items():
         shop, kind, key, variant = json.loads(request_id)
         texts = responses[request_id]['choices']
-        if len(texts) != request['n']:
-            raise ValueError(f'{request_id}: expected {request["n"]} choices')
+        if len(texts) > request['n']:
+            raise ValueError(f'{request_id}: expected at most {request["n"]} choices')
         samples = []
         for text in texts:
             try:
                 sample = MODELS[kind].model_validate(_json(text)).model_dump()
+                if kind == 'B':
+                    sample = _mapping_sample(sample, request, key[1])
                 if kind == 'A':
                     # Older responses occasionally changed only source-name case.
                     names = list(request.get('source_groups', {})) or [s['name'] for s in inventories[shop]['sources']]
@@ -430,4 +466,9 @@ def collect_stage(requests_path, responses_path, profiles, inventories):
             profile.rules.update(result.rules)
             profile.units, profile.date_range = result.units, result.date_range
             profile.repair_rounds += 1
+    for shop in sorted({shop for shop, _, _ in groups}):
+        shop_groups = [(kind, key) for owner, kind, key in groups if owner == shop]
+        rejected = sum(updated[shop].confidence[f'{kind}/{key}/@unparseable'] for kind, key in shop_groups)
+        mapped = sum(len(mapping.columns) for mapping in updated[shop].mappings.values())
+        print(f'{shop}: collected {len(shop_groups)} groups, {mapped} source mappings, {int(rejected)} unusable samples')
     return updated

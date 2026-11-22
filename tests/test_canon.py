@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import weakref
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -258,6 +259,22 @@ class CanonTests(unittest.TestCase):
             self.cli('B')
             read.assert_called_once_with(self.folders[profile.shop])
 
+    def test_c_preparation_releases_frames_between_shops(self):
+        previous, loaded = [], []
+
+        def load(shop):
+            if previous:
+                self.assertIsNone(previous[-1]())
+            frames = read_shop(self.folders[shop])
+            previous.append(weakref.ref(next(iter(frames.values()))))
+            loaded.append(shop)
+            return frames
+
+        path = prepare_stage('C', self.inventories, self.fixtures, self.root / 'lazy-c', frames=load)
+        self.assertEqual(loaded, list(self.inventories))
+        self.assertIsNone(previous[-1]())
+        self.assertEqual(len(read_jsonl(path)), sum(2 * (len(p.tables) + 2) for p in self.fixtures.values()))
+
     def test_group_normalization_order_rows_and_mapping_expansion(self):
         shop = 'fixture_split'
         inventory = json.loads(json.dumps(self.inventories[shop]))
@@ -290,6 +307,42 @@ class CanonTests(unittest.TestCase):
         self.assertEqual(set(expanded['items_2.csv']), set(renamed))
         for old, new in zip(original, renamed):
             self.assertEqual(expanded['items_2.csv'][new], mapping[old])
+
+        def answer_for(name, columns=None):
+            return json.dumps(dict(columns={name: columns if columns is not None else
+                                           {c: h.model_dump() for c, h in mapping.items()}}))
+
+        rows = list(requests.values())
+        sample, greedy = rows
+        # Resolve labels before voting, including an unrelated single label whose
+        # identity comes from the request. Reject an incomplete column mapping.
+        write_jsonl(folder / 'responses.jsonl', [
+            dict(id=sample['id'], choices=[answer_for('  ITEMS_2.CSV  '),
+                                          answer_for('model chosen label'),
+                                          answer_for(group_name, {})]),
+            dict(id=greedy['id'], choices=[answer_for(group_name.upper())])])
+        collected = collect_stage(path, folder / 'responses.jsonl', {shop: profile}, {shop: inventory})[shop]
+        self.assertEqual(collected.mappings['items'].columns, expanded)
+        self.assertEqual(collected.confidence[f'B/{json.dumps(["items", group_name])}/@unparseable'], 1)
+        # Accent/case/whitespace aliases also resolve when several labels occur;
+        # conflicting or unrelated multi-source answers are unusable.
+        request = dict(sample, source_groups={group_name: {'Đơn Hàng.csv': original}})
+        from canon.profiler import _mapping_sample
+        sample_answer = json.loads(answer_for('  DON   HANG.CSV '))
+        sample_answer['columns']['unrelated.csv'] = {}
+        normalized = _mapping_sample(sample_answer, request, group_name)
+        self.assertEqual(set(normalized['columns']), {group_name})
+        write_jsonl(folder / 'responses.jsonl', [
+            dict(id=sample['id'], choices=[answer_for(group_name)]),
+            dict(id=greedy['id'], choices=[])])
+        collected = collect_stage(path, folder / 'responses.jsonl', {shop: profile}, {shop: inventory})[shop]
+        self.assertEqual(collected.confidence[f'B/{json.dumps(["items", group_name])}/@unparseable'], 3)
+        write_jsonl(folder / 'responses.jsonl', [dict(id=row['id'], choices=[answer_for(group_name, {})] * row['n'])
+                                               for row in rows])
+        before = profile.model_dump()
+        with self.assertRaisesRegex(ValueError, 'zero samples parse'):
+            collect_stage(path, folder / 'responses.jsonl', {shop: profile}, {shop: inventory})
+        self.assertEqual(profile.model_dump(), before)
 
     def test_group_role_expansion_restores_member_years_and_aligns_names(self):
         shop = 'monthly'

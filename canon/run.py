@@ -86,13 +86,16 @@ def main(argv=None):
             raise SystemExit('Validation failures recorded; prepare stage repair.')
     else:
         frames = None
-        if args.stage in ('B', 'C'):
+        if args.stage == 'C':
+            # prepare_stage consumes and releases one shop at a time.
+            frames = lambda shop: read_shop(shop_folder(args.data_root, inventories[shop]))
+        elif args.stage == 'B':
             frames = {}
             for shop, inventory in inventories.items():
                 detected = {s['name']: s.get('reader', {}).get('header_row') for s in inventory['sources']}
                 needs_headers = any(s.header_row is not None and s.header_row != detected[s.name]
                                     for table in profiles[shop].tables for s in table.sources)
-                if args.stage == 'C' or needs_headers:
+                if needs_headers:
                     frames[shop] = read_shop(shop_folder(args.data_root, inventory))
         reports = None
         if args.stage == 'repair':

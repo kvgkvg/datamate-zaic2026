@@ -1,7 +1,9 @@
 """Offline PoT integration tests. All LLM replies and data are synthetic."""
 import asyncio
+import base64
 from collections import Counter
 import contextlib
+import gzip
 import io
 import json
 from pathlib import Path
@@ -272,17 +274,21 @@ def solve(frames, as_of):
             calls.append(code)
             with contextlib.redirect_stdout(io.StringIO()) as stdout:
                 exec(code, {})
-            return True, stdout.getvalue()
+            return True, 'remote log\n' + stdout.getvalue() + '\nremote log'
         with patch('scripts.cloud.run', side_effect=fake_run):
             cloud.pull(str(remote), str(local), chunk_mb=.0001)
         self.assertGreater(len(calls), 3)
         self.assertEqual(local.read_bytes(), remote.read_bytes())
         local.write_bytes(b'original')
-        with patch('scripts.cloud.run', side_effect=[(True, '__DATAMATE_PULL__1024\n'), (False, 'failure')]):
+        encoded = base64.b64encode(gzip.compress(remote.read_bytes()[:104])).decode()
+        chunk_output = '__DM_BEGIN__\n' + '\n'.join(encoded[i:i + 76] for i in range(0, len(encoded), 76)) + '\n__DM_END__\n'
+        with patch('scripts.cloud.run', side_effect=[(True, 'SIZE 1024\n'), (True, chunk_output), (False, 'failure')]):
             with self.assertRaises(RuntimeError):
-                cloud.pull(str(remote), str(local))
+                cloud.pull(str(remote), str(local), chunk_mb=.0001)
         self.assertEqual(local.read_bytes(), b'original')
-        self.assertFalse(local.with_name(local.name + '.part').exists())
+        # The current protocol preserves the destination and leaves its partial
+        # download for inspection when a chunk fails.
+        self.assertEqual(local.with_name(local.name + '.part').read_bytes(), remote.read_bytes()[:104])
 
     def test_extraction_and_formats(self):
         code = 'import re\ndef solve(frames, as_of):\n    return {"type":"number","answer":0}'
