@@ -138,15 +138,31 @@ def _mapped(profile, table, frames, metrics):
     descriptions = profile.extra_columns.setdefault(table.name, {})
     for source in table.sources:
         frame = _source_frame(frames[source.name], source)
-        columns = mapping.columns[source.name]
-        if set(frame.columns) != set(columns):
-            raise ValueError(f'{table.name}/{source.name}: mapping must cover every source column')
-        targets = [c.field for c in columns.values() if c.field != 'extra']
-        if len(set(targets)) != len(targets):
-            raise ValueError(f'{table.name}/{source.name}: duplicate canonical targets')
+        columns = dict(mapping.columns[source.name])
         allowed = TABLES[table.role].model_fields if table.role in TABLES else set().union(*(m.model_fields for m in TABLES.values()))
-        if set(targets) - set(allowed):
-            raise ValueError(f'{table.name}: invalid canonical fields {set(targets) - set(allowed)}')
+        demoted = []
+        # Repair instead of failing: LLM mappings are noisy; anything not a valid, unique canonical
+        # target survives as an extra column (rulebook-agnostic, no shop-specific logic).
+        for column in [c for c in columns if c not in frame.columns]:
+            del columns[column]; demoted.append((column, 'not in source'))
+        seen = set()
+        for column, hint in list(columns.items()):
+            field = hint.field
+            if field != 'extra' and (field not in allowed or field in seen):
+                note = f'{field} (invalid)' if field not in allowed else f'{field} (duplicate)'
+                columns[column] = hint.model_copy(update={'field': 'extra', 'description': f"{hint.description or ''} [{note}]".strip()})
+                demoted.append((column, note))
+            elif field != 'extra':
+                seen.add(field)
+        for column in frame.columns:
+            if column not in columns:
+                columns[column] = type(next(iter(mapping.columns[source.name].values())))(field='extra', description='unmapped')
+                demoted.append((column, 'unmapped'))
+                all_columns.add(column)
+        if demoted:
+            metrics.append(dict(table=table.name, source=source.name, demoted_mappings=[list(d) for d in demoted]))
+            extensions.update(extra_names(sorted(all_columns)))
+        targets = [c.field for c in columns.values() if c.field != 'extra']
         out = pd.DataFrame(index=frame.index)
         raw_out = pd.DataFrame(index=frame.index)
         rule = profile.rules.get(table.name)
