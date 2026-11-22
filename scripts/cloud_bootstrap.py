@@ -91,6 +91,7 @@ def artifacts():
 
 
 BUILD_ALL = f"""#!/bin/bash
+until grep -q PIP_DONE {W}/setup_pip.log 2>/dev/null; do sleep 10; done
 cd {W}/zaic/datamate
 rm -rf artifacts/buildlogs; mkdir -p artifacts/buildlogs
 ls artifacts/profiles | grep -E '^(biz|dev)_[0-9]+\\.json$' | sed 's/.json//' > {W}/shops.txt
