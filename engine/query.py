@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any, Literal
 from functools import lru_cache
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, model_validator
 from rapidfuzz.fuzz import WRatio, token_set_ratio
 import unicodedata
 import re
@@ -42,11 +42,43 @@ class EntityMention(BaseModel):
     text: str
 
 
+class CompareTo(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    kind: Literal['previous', 'same_period_last_year', 'before_tet', 'morning', 'price_increase']
+    n: int | None = Field(None, ge=1)
+    new_price: float | None = None
+
+    @model_validator(mode='after')
+    def validate_window(self):
+        if self.kind == 'price_increase' and self.n is None:
+            raise ValueError('price_increase requires n')
+        return self
+
+
+class ValueOutput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    measure: str
+    period: PeriodSpec | None = None
+    filters: list[Filter] = Field(default_factory=list)
+
+
+class Series(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    measure: str
+    unit: Literal['month', 'week', 'day']
+    count: int = Field(ge=1, le=366)
+    end: date
+    order: Literal['asc', 'desc'] = 'asc'
+
+
 class QuerySpec(BaseModel):
     model_config = ConfigDict(extra='forbid')
     measure: str
     period: PeriodSpec
     compare_period: PeriodSpec | None = None
+    compare_to: CompareTo | None = None
+    outputs: list[ValueOutput] | None = Field(None, min_length=1, max_length=366)
+    series: Series | None = None
     compare_op: Literal['diff','pct_change','ratio','share_of_total'] | None = None
     filters: list[Filter] = Field(default_factory=list)
     group_by: list[str] = Field(default_factory=list)
@@ -235,6 +267,45 @@ def execute(shop, spec, *, calendar_path=None):
             spec, _ = repair_spec(spec)
             q = QuerySpec.model_validate(spec)
         else: q = spec
+        if q.compare_to and q.compare_op not in ('diff','pct_change','ratio'):
+            raise Abstain('compare_to requires a comparison operation', 'invalid_spec')
+        if q.outputs is not None or q.series is not None:
+            if q.outputs is not None and q.series is not None:
+                raise Abstain('Choose outputs or series', 'invalid_spec')
+            if q.compare_op or q.group_by or q.rank or q.threshold or q.compare_to:
+                raise Abstain('Multi-value plans require scalar children', 'invalid_spec')
+            outputs = q.outputs
+            if q.series:
+                from datetime import timedelta
+                from .period import shift_month, month_end
+                series = q.series
+                outputs = []
+                for i in range(series.count-1, -1, -1):
+                    if series.unit == 'month':
+                        d = shift_month(series.end.replace(day=1), -i)
+                        period = PeriodSpec(kind='month', month=d.month, year=d.year)
+                    elif series.unit == 'week':
+                        d = series.end-timedelta(days=series.end.weekday()+7*i)
+                        period = PeriodSpec(kind='week', date=d)
+                    else:
+                        period = PeriodSpec(kind='day', date=series.end-timedelta(days=i))
+                    outputs.append(ValueOutput(measure=series.measure, period=period))
+                if series.order == 'desc': outputs.reverse()
+            children = []
+            for output in outputs:
+                child = q.model_copy(deep=True)
+                child.outputs = child.series = None
+                child.measure = output.measure
+                child.period = output.period or q.period
+                child.filters += output.filters
+                child.output = Output(type='number')
+                result = execute(shop, child, calendar_path=calendar_path)
+                if not isinstance(result, Result): return result
+                children.append(result)
+            return Result([r.value for r in children], 'list', {
+                'entities': [e for r in children for e in r.evidence.get('entities', [])],
+                'derived_dependency': any(r.evidence.get('derived_dependency') for r in children),
+                'outputs': [r.evidence for r in children]})
         from nlu.entities import screen_entities, ALIASES, ENTITY_DIMS
         q = q.model_copy(deep=True)
         dropped = screen_entities(q, shop.as_of)
@@ -316,13 +387,17 @@ def execute(shop, spec, *, calendar_path=None):
                 continue
             filters.append(Filter(dim=dim,value=candidate.code))
             resolved.append(candidate.__dict__)
+        cp = None
+        if q.compare_op and q.compare_op != 'share_of_total':
+            from .comparison import windows
+            p, cp, filters = windows(shop, q, p, filters, calendar_path)
         kind=REGISTRY[q.measure].output_kind
         collection_measure = REGISTRY[q.measure].default_aggregation == 'list' and kind == 'name'
         grouped_cache = {}
         if q.group_by and not q.compare_op and not collection_measure:
             from .vector import fast, UNSUPPORTED
             names = {q.measure, *(q.output.columns[len(q.group_by):] if q.output.type == 'table' else [])}
-            if q.rank and q.rank.by: names.add(q.rank.by)
+            if q.rank and q.rank.by and q.rank.by != 'code': names.add(q.rank.by)
             for name in names:
                 values = fast(name,shop,p,filters,group_by=q.group_by,**params)
                 if values is not UNSUPPORTED: grouped_cache[name] = values
@@ -333,8 +408,6 @@ def execute(shop, spec, *, calendar_path=None):
             a=evaluate(name,shop,p,ff,**params)
             if not q.compare_op: return a
             if q.compare_op=='share_of_total': return 100*divide(a,evaluate(name,shop,p,(),**params))
-            cp=resolve(q.compare_period,shop.as_of,shop.data_start,shop.data_end,calendar_path) if q.compare_period else previous(p)
-            cp.check_coverage(shop.data_start,shop.data_end)
             b=evaluate(name,shop,cp,ff,**params)
             if q.compare_op=='diff': return a-b
             if q.compare_op=='pct_change': return 100*divide(a-b,b)
@@ -357,13 +430,13 @@ def execute(shop, spec, *, calendar_path=None):
                     if not value: continue
                     value = sum(r.get('qty_remaining',r.get('qty_base',0)) for r in value)
                 if q.threshold and not q.threshold.comparator.test(value,q.threshold.value): continue
-                score=compute(ff,q.rank.by) if q.rank and q.rank.by else value
+                score=tuple(str(v) for v in g) if q.rank and q.rank.by == 'code' else compute(ff,q.rank.by) if q.rank and q.rank.by else value
                 if collection_measure and not (q.rank and q.rank.by):
                     members=compute(ff)
                     score=min(day(r['expiry']) for r in members) if members and members[0].get('expiry') else tuple(str(v) for v in g)
                 entries.append((g,value,score,ff))
             entries.sort(key=lambda e:tuple(str(v) for v in e[0]))
-            entries.sort(key=lambda e:e[2],reverse=(not q.rank or q.rank.order=='desc') if not collection_measure or q.rank and q.rank.by else False)
+            entries.sort(key=lambda e:e[2],reverse=False if q.rank and q.rank.by == 'code' else (not q.rank or q.rank.order=='desc') if not collection_measure or q.rank and q.rank.by else False)
             if q.rank and q.rank.k: entries=entries[:q.rank.k]
             labels=lambda e:[_label(shop,d,v) for d,v in zip(q.group_by,e[0])]
             if q.output.type=='table':
@@ -394,6 +467,12 @@ def execute(shop, spec, *, calendar_path=None):
             if isinstance(value,list) and value and isinstance(value[0],dict):
                 value.sort(key=lambda r:str(r.get('product') or r.get('lot_id') or r.get('name')))
                 if any(r.get('expiry') for r in value): value.sort(key=lambda r:day(r['expiry']))
+                if kind == 'name' and q.output.type != 'table' and q.measure != 'nearest_expiry_lot':
+                    distinct = {}
+                    for row in value:
+                        key = row.get('product') or row.get('product_id') or row.get('lot_id') or row.get('name')
+                        distinct.setdefault(key, row)
+                    value = list(distinct.values())
                 if q.rank and q.rank.k: value=value[:q.rank.k]
                 if q.output.type=='table':
                     cols=q.output.columns or ['name','qty_base']
@@ -415,7 +494,8 @@ def execute(shop, spec, *, calendar_path=None):
         if q.output.type in ('number','percent') and (isinstance(value,bool) or not isinstance(value,(int,float))):
             raise Abstain('Kết quả không phải một số')
         if q.output.type=='list' and not isinstance(value,list): raise Abstain('Kết quả không phải danh sách')
-        return Result(value,q.output.type,{'measure':q.measure,'period':{'start':p.start.isoformat(),'end':p.end.isoformat()},
+        from .comparison import derived_dependency
+        return Result(value,q.output.type,{'derived_dependency':derived_dependency(shop,q), 'compare_period': {'start':cp.start.isoformat(),'end':cp.end.isoformat()} if cp else None, 'measure':q.measure,'period':{'start':p.start.isoformat(),'end':p.end.isoformat()},
                                            'entity_mentions_dropped':dropped,'as_of':shop.as_of.isoformat(),'entities':resolved,'filters':[f.model_dump() for f in filters],
                                            'derivations':shop.metadata.get('derivations',{})})
     except (Unanswerable,Abstain) as error: return error

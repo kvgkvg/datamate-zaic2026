@@ -54,8 +54,8 @@ class QueryTests(unittest.TestCase):
         self.assertEqual({c.code for c in ctx.exception.candidates[:2]},{'A','A2'})
     def test_comparisons_and_thresholds(self):
         self.answer(550,compare_op='diff')
-        self.answer(511.11,compare_op='pct_change',compare_period={'kind':'last_month'},output={'type':'percent'})
-        self.answer(6.11,compare_op='ratio',compare_period={'kind':'last_month'})
+        self.answer(511.11,compare_op='pct_change',compare_period={'kind':'date_range','start':'2024-02-01','end':'2024-02-29'},output={'type':'percent'})
+        self.answer(6.11,compare_op='ratio',compare_period={'kind':'date_range','start':'2024-02-01','end':'2024-02-29'})
         self.answer(50.91,compare_op='share_of_total',filters=[{'dim':'customer','value':'C1'}],output={'type':'percent'})
         self.answer(10,period={'kind':'day','date':'2024-03-01'},compare_period={'kind':'day','date':'2024-02-28'},compare_op='diff')
         self.answer(True,threshold={'comparator':'ge','value':550},output={'type':'boolean'})

@@ -103,8 +103,13 @@ def tag(text, as_of):
     cues = list(re.finditer(r'\bso voi\b|\bso\s+(?=thang|tuan|ky|hom|ca|truoc tet)|\bvoi\s+(?=ky truoc|cung ky)', text))
     cue = cues[0] if len(cues)==1 else None
     result = []
+    # Prefix comparisons do not turn the later explicit target into baseline:
+    # 'So với tháng liền trước, doanh thu tháng 3/2026 ...'.
+    relative_head = re.match(r'(?:(?:cung ky)\s+)?(?:thang|tuan|quy|nam)\s+(?:lien\s+)?(?:truoc|roi|ngoai)\b', text[cue.end():].lstrip()) if cue else None
+    head_end = cue.end() + len(text[cue.end():]) - len(text[cue.end():].lstrip()) + relative_head.end() if relative_head else None
     for m in chosen:
         role = 'cutoff' if m.period.kind=='until_end_of_day' else 'compare' if cue and m.span[0]>=cue.end() else 'main'
+        if head_end is not None and m.span[0] >= head_end: role = 'main'
         result.append(Match(m.span, m.period, m.confidence, role))
     # Compose a unique base with shift/weekday/hour constraints on each side.
     for role in ('main','compare'):
@@ -129,7 +134,7 @@ def tag(text, as_of):
         try:
             p = resolve(base, today)
             cp = None
-            if re.match(r'ky truoc', tail) or base.kind=='this_month' and re.match(r'thang (?:truoc|roi)',tail):
+            if re.match(r'ky truoc', tail) or base.kind in ('month','this_month','last_month') and re.match(r'(?:cung ky )?thang (?:lien )?(?:truoc|roi)',tail):
                 q = previous(p); cp = ps('date_range', start=q.start, end=q.end)
             elif re.match(r'cung ky nam (?:truoc|ngoai)', tail):
                 cp = ps('date_range', start=shift_month(p.start,-12), end=shift_month(p.end,-12))

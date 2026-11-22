@@ -81,3 +81,12 @@ Offline synthetic verification:
 ```bash
 .venv/bin/python -m unittest discover -s tests -v
 ```
+
+TASK 13 calibration uses leave-one-shop-out folds on train. Each shop's
+thresholds are fitted using only the other shops. Three simple models compete
+by pooled OOF PA: type, type plus conservative derivation dependency, and those
+features plus exact/fuzzy entity confidence. Unseen strata abstain. Model
+selection itself uses OOF results, so report the remaining selection optimism.
+`pred_train_oof.jsonl` stores the held-out predictions; `calib.json` stores
+fold thresholds, candidate OOF PA, and the selected full-train thresholds for
+public deployment. The ordinary `pred_train.jsonl` is the in-sample comparison.

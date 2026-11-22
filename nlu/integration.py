@@ -33,6 +33,14 @@ def parse_question_sample(row, question):
         value = getattr(adapter,field)
         if isinstance(value,PeriodSpec): value = value.model_dump(mode='json',exclude_none=True)
         cleaned[field] = value
+    if cleaned.get('compare_to') is not None:
+        # Structured baseline owns comparison resolution; temporal tagging must
+        # not manufacture a second, conflicting baseline.
+        cleaned['compare_period'] = None
+    if cleaned.get('outputs') is not None or cleaned.get('series') is not None:
+        cleaned['group_by'] = []
+        cleaned['rank'] = None
+        adapter.output.type = 'list'
     cleaned['compare_op'] = adapter.compare_op
     output['type'] = adapter.output.type
     cleaned['output'] = output
@@ -99,6 +107,13 @@ def temporal_overrides(spec, question, matches=None):
     for role, field in [('main','period'), ('compare','compare_period')]:
         rows = [m for m in matches if m.role==role and m.confidence>=.9]
         if len(rows)==1 and (role=='main' or spec.compare_op):
+            old = getattr(spec,field)
+            # A contained date is only an anchor for an explicitly stated
+            # N-day window. Keep the stored range instead of shrinking it.
+            if (isinstance(old, PeriodSpec) and old.kind == 'date_range' and
+                    rows[0].period.kind == 'day' and old.start <= rows[0].period.date <= old.end and
+                    re.search(r'\b\d+\s+ngay\s+(?:ke tu|dau|ngay truoc|lien truoc)', fold(text))):
+                continue
             if getattr(spec,field)!=rows[0].period:
                 setattr(spec,field,rows[0].period)
                 changes.append(field)

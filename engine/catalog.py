@@ -30,7 +30,9 @@ def render_catalog(shop=None):
                  'avg_purchase_price = giá nhập bình quân theo số lượng nhập. '
                  '“nhóm X”→category filter, không phải product_name. '
                  '“ca chiều so với ca sáng”→shift comparison, baseline morning. '
-                 'Thực thể mơ hồ→abstain; hoà theo mã tăng.')
+                 'compare_to kind=previous/same_period_last_year/before_tet/morning/price_increase (n,new_price); engine tính kỳ. '
+                 'outputs [{measure,period,filters}] trả list số theo thứ tự; series {measure,unit,count,end,order} cho chuỗi kỳ. '
+                 'stock_in_big_units trả [nguyên,lẻ cơ bản]. Thực thể mơ hồ→abstain; hoà theo mã tăng.')
     return '\n'.join(lines)
 
 

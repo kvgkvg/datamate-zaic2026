@@ -202,9 +202,11 @@ def request_schema(summary):
     measures, dims = available_measures(summary), available_dims(summary)
     schema['properties']['measure']['enum'] = measures+['unanswerable']
     schema['$defs']['Filter']['properties']['dim']['enum'] = dims
+    for name in ('ValueOutput', 'Series'):
+        schema['$defs'][name]['properties']['measure']['enum'] = measures
     schema['properties']['group_by']['items']['enum'] = dims
     # rank.by remains nullable, as in QuerySpec.
-    schema['$defs']['Rank']['properties']['by']['anyOf'][0]['enum'] = sorted(set(dims+measures))
+    schema['$defs']['Rank']['properties']['by']['anyOf'][0]['enum'] = sorted(set(dims+measures+['code']))
     from engine.repair import required_nullable_schema
     return required_nullable_schema(schema)
 
@@ -232,7 +234,20 @@ def build_messages(question, shop, rulebook, retriever=None, summary=None):
               'measure=revenue, compare_op=pct_change, output.type=percent; '
               '“Số đơn chênh lệch/hơn kém bao nhiêu” -> measure=order_count, compare_op=diff; '
               '“Doanh thu nhóm chiếm bao nhiêu %” -> measure=revenue, compare_op=share_of_total. '
-              'So kỳ trước: compare_period=null, engine tự lấy previous(period). '
+              'So kỳ trước: compare_to={kind:previous}, compare_period=null; engine tính cửa sổ. '
+              'Cùng kỳ năm trước: compare_to={kind:same_period_last_year}; trước Tết: kind=before_tet; '
+              'ca chiều với sáng: kind=morning, period shift afternoon. '
+              'Hiệu ứng tăng giá: measure=qty_sold_base, compare_to={kind:price_increase,n:N,new_price:giá mới}, '
+              'period chứa ngày tăng hoặc all_data nếu không ghi ngày; lọc mặt hàng. Engine tra bảng giá, '
+              'lấy N ngày kể từ lần tăng đầu lên giá đó và N ngày ngay trước, bỏ huỷ/trả. '
+              'Không dùng compare_period đồng thời compare_to. '
+              'Nhiều số theo thứ tự câu hỏi: outputs=[{measure,period,filters},...] và output list; '
+              'mỗi output là một số, filters bổ sung bộ lọc chung. '
+              'Chuỗi N tháng/tuần/ngày: series={measure,unit:month|week|day,count:N,end:YYYY-MM-DD,order:asc|desc}; '
+              'asc cũ tới mới; end xác định kỳ cuối, kỳ tháng/tuần đủ kỳ. Không dùng outputs cùng series. '
+              'Tồn theo đơn vị lớn: stock_in_big_units, output list [nguyên,lẻ cơ bản]. '
+              'Danh sách có số đo giảm dần, hoà mã tăng; hạn dùng sớm nhất mỗi hàng trước, hoà mã; '
+              'không có số đo: rank.by=code, theo mã tăng. '
               'Không dùng output percent cho một số tiền/số lượng tuyệt đối. '
               'weekday_average_revenue dùng period.kind=weekday với within là kỳ gốc; '
               'weekday 0=thứ Hai. number/percent là số JSON; boolean true/false; '

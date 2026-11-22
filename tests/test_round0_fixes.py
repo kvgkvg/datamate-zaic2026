@@ -75,7 +75,7 @@ class Round0Tests(unittest.TestCase):
     def test_output_defaults_and_entity_parameters(self):
         self.assertEqual(self.run_spec('cancel_rate').to_dict(),{'type':'percent','answer':25.0})
         self.assertEqual(self.run_spec('busiest_day').to_dict(),{'type':'date','answer':'2026-05-01'})
-        self.assertEqual(self.run_spec('most_popular_item').to_dict(),{'type':'string','answer':'Gạo'})
+        self.assertEqual(self.run_spec('most_popular_item').to_dict(),{'type':'string','answer':'Đậu'})
         self.assertEqual(self.run_spec('price_on',params={'product_name':'Gạo'}).value,10)
         self.assertEqual(self.run_spec('qty_sold_base',params={'product':'Gạo','unit':'kg'}).value,2)
         self.assertEqual(self.run_spec('avg_order_value').value,18)
@@ -88,7 +88,7 @@ class Round0Tests(unittest.TestCase):
 
     def test_collections_tables_date_ranking_and_price_event(self):
         result = self.run_spec('most_popular_item',params={'limit':2})
-        self.assertEqual(result.to_dict(),{'type':'list','answer':['Gạo','Đậu']})
+        self.assertEqual(result.to_dict(),{'type':'list','answer':['Đậu','Gạo']})
         result = self.run_spec('revenue',group_by=['product'],rank={'k':2},
                                output={'type':'table','columns':['product','revenue','order_count']})
         self.assertEqual(result.value,{'columns':['product','revenue','order_count'],

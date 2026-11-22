@@ -20,33 +20,65 @@ def apply(run_dir, calibration):
     return predictions
 
 
+def threshold_key(row, model='type'):
+    key = row['candidate']['type']
+    if model in ('type_provenance', 'type_provenance_entity'):
+        key += '|derived=' + str(bool(row['features'].get('derived_dependency', False)))
+    if model == 'type_provenance_entity':
+        key += '|entity=' + ('exact' if row['features'].get('entity_confidence', 0) >= 1 else 'fuzzy')
+    return key
+
+
+def fit(rows, answers, score, model='type'):
+    from collections import defaultdict
+    groups = defaultdict(list)
+    for row in rows: groups[threshold_key(row, model)].append(row)
+    thresholds = {}
+    for key, subset in sorted(groups.items()):
+        # Each accepted candidate has a fixed signed reward; cumulative sums
+        # avoid repeatedly invoking the official evaluator at every threshold.
+        rewards = [(r['features']['vote_share'], score(decide(r, dict(default_threshold=0)), answers[r['id']]))
+                   for r in subset]
+        grid = sorted({0., 1.01, *(v for v, _ in rewards)})
+        thresholds[key] = max(grid, key=lambda tau: (sum(v for share, v in rewards if share >= tau), tau))
+    return dict(split='train', model=model, thresholds=thresholds, default_threshold=1.01)
+
+
 def calibrate(run_dir, data_root=DATA_ROOT, out=None):
     folder = Path(run_dir)
-    questions, answers = train_data(folder,data_root)
+    questions, answers = train_data(folder, data_root)
     rows = read(folder/'pred.jsonl')
-    if len(rows)!=len(questions) or {r['id'] for r in rows} != set(questions):
+    if len(rows) != len(questions) or {r['id'] for r in rows} != set(questions):
         raise ValueError('Calibration needs one vote record per train question')
     score = evaluator(data_root).score_single_prediction
-    grid = sorted({i/20 for i in range(21)} | {1.01} | {r['features']['vote_share'] for r in rows})
-    def metrics(subset, tau):
-        preds = [decide(r,dict(default_threshold=tau)) for r in subset]
-        return dict(pa=sum(score(p,answers[r['id']]) for p,r in zip(preds,subset))/max(1,len(subset)),
-                    coverage=sum(p['type']!='abstain' for p in preds)/max(1,len(subset)))
-    thresholds = {}
-    for kind in sorted({r['candidate']['type'] for r in rows} - {'abstain'}):
-        subset = [r for r in rows if r['candidate']['type']==kind]
-        # Higher threshold breaks PA ties conservatively.
-        thresholds[kind] = max(grid,key=lambda tau:(metrics(subset,tau)['pa'],tau))
-    curve = [dict(tau=tau,**metrics(rows,tau)) for tau in grid]
-    result = dict(split='train',objective='PA=(correct-wrong)/N',thresholds=thresholds,
-                  default_threshold=1.01,curve=curve,questions=len(rows),
-                  provenance=str(folder.resolve()),evaluation='training fit; not held-out performance')
-    out = Path(out or folder/'calib.json'); out.parent.mkdir(parents=True,exist_ok=True)
-    out.write_text(json.dumps(result,indent=2)+'\n')
-    print('Train fit: tau | PA | coverage')
-    for row in curve: print(f'{row["tau"]:.4f} | {row["pa"]:.6f} | {row["coverage"]:.4f}')
-    print('Per-output thresholds:',json.dumps(thresholds,sort_keys=True))
-    apply(folder,result)
+    shops = sorted({questions[r['id']]['business_id'] for r in rows})
+    if len(shops) < 2: raise ValueError('Group calibration needs at least two shops')
+    candidates = {}
+    for model in ('type', 'type_provenance', 'type_provenance_entity'):
+        oof, folds = [], {}
+        for shop in shops:
+            train = [r for r in rows if questions[r['id']]['business_id'] != shop]
+            test = [r for r in rows if questions[r['id']]['business_id'] == shop]
+            cal = fit(train, answers, score, model)
+            folds[shop] = cal
+            oof.extend(dict(id=r['id'], business_id=shop, **decide(r, cal)) for r in test)
+        candidates[model] = dict(pa=sum(score(p, answers[p['id']]) for p in oof)/len(rows),
+                                 folds=folds, predictions=oof)
+    # Simpler model wins ties. Model choice uses OOF, so this estimate still
+    # carries selection optimism; it is not an untouched final test set.
+    chosen = max(candidates, key=lambda m: candidates[m]['pa'])
+    result = fit(rows, answers, score, chosen)
+    result.update(objective='PA=(correct-wrong)/N', questions=len(rows),
+                  provenance=str(folder.resolve()),
+                  evaluation='Leave-one-shop-out thresholds; model selected by OOF PA (selection optimism remains)',
+                  oof_pa=candidates[chosen]['pa'],
+                  candidate_oof_pa={m: v['pa'] for m, v in candidates.items()},
+                  folds=candidates[chosen]['folds'])
+    out = Path(out or folder/'calib.json'); out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(result, indent=2)+'\n')
+    write(folder/'pred_train_oof.jsonl', candidates[chosen]['predictions'])
+    apply(folder, result)
+    print(json.dumps({k:v for k,v in result.items() if k not in ('folds','thresholds')}, indent=2))
     return result
 
 

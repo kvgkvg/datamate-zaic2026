@@ -27,7 +27,7 @@ def vote(samples, expected=None):
     clusters.sort(key=lambda c:-len(c))
     winner = clusters[0] if clusters else []
     tied = len(clusters)>1 and len(clusters[0]) == len(clusters[1])
-    features = dict(vote_share=len(winner)/expected, distinct_answers=len(clusters),
+    features = dict(derived_dependency=any(s.get('evidence',{}).get('derived_dependency',False) for s in winner), vote_share=len(winner)/expected, distinct_answers=len(clusters),
                     executor_errors=sum(bool(s.get('error')) for s in samples),
                     spec_validity=sum(bool(s.get('spec_valid')) for s in samples)/expected,
                     capability_failed=all(s.get('capability_failed',False) for s in winner) if winner else False,
@@ -46,7 +46,9 @@ def decide(record, calibration=None):
     candidate, features = record['candidate'], record['features']
     if candidate['type'] == 'unanswerable' and candidate.get('reason_code') not in ('period_outside_data','info_not_recorded'):
         return {'type':'abstain'}
-    threshold = calibration.get('thresholds',{}).get(candidate['type'],calibration.get('default_threshold',2/3))
+    from .calibrate import threshold_key
+    key = threshold_key(record, calibration.get('model', 'type'))
+    threshold = calibration.get('thresholds',{}).get(key,calibration.get('default_threshold',2/3))
     if features['tied'] or candidate['type']=='abstain' or features['vote_share'] < threshold:
         return {'type':'abstain'}
     if (candidate['type'] == 'unanswerable' and features.get('llm_unanswerable')

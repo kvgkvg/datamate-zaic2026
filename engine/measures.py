@@ -330,20 +330,9 @@ def price_on(s,p,f=(),**kw):
 
 @measure('Lượng sau và trước lần tăng đầu tiên lên cùng giá.', ('price_history',),'qty','list')
 def price_increase_effect(s,p,f=(),n=7,new_price=None,**kw):
-    rows=select(s.dated('price_history','effective_date',s.history()),f)
-    events=[]; seen=set(); last={}
-    for r in sorted(rows,key=lambda r:day(r['effective_date'])):
-        key=r['product']; old=r.get('old_price',last.get(key))
-        if old is None: old=last.get(key)
-        price=r.get('new_price')
-        if price is None: _missing('new_price')
-        if old is not None and price>old and (key,price) not in seen:
-            if new_price is None or price==new_price: events.append(r)
-            seen.add((key,price))
-        last[key]=price
-    events=[r for r in events if p.contains(day(r['effective_date']))]
-    if len(events)!=1: raise Unanswerable('Cần một lần tăng giá xác định')
-    r=events[0]; d=day(r['effective_date']); ff=[{'dim':'product','value':r['product']}]
+    from .comparison import price_event
+    r=price_event(s,p,f,new_price)
+    d=day(r['effective_date']); ff=[{'dim':'product','value':r['product']}]
     return [qty_sold_base(s,Period(d,d+timedelta(days=n-1)),ff), qty_sold_base(s,Period(d-timedelta(days=n),d-timedelta(days=1)),ff)]
 
 
@@ -459,8 +448,17 @@ def big_spender(s,p,f=(),**kw):
 def most_cancelling_customer(s,p,f=(),**kw): return winner([r for r in orders(s,p,f,True) if r['customer'] and r['status']=='cancelled'],'customer')
 
 
-@measure('Mặt hàng có trong nhiều đơn hợp lệ nhất.', ('lines',),'name','argmax')
-def most_popular_item(s,p,f=(),k=None,**kw): return winner(sales(s,p,f,True),'product','order_id',k=k)
+@measure('Bán chạy theo tổng lượng cơ bản, bỏ huỷ/trả và phí; hoà mã tăng.', ('lines',),'name','argmax')
+def most_popular_item(s,p,f=(),k=None,**kw):
+    rows=sales(s,p,f,True)
+    total(rows,'qty_base')
+    scores={}
+    for row in rows:
+        key=row.get('product')
+        if key is not None: scores[key]=scores.get(key,0)+row['qty_base']
+    if not scores: raise Unanswerable('Không có đối tượng phù hợp')
+    ranked=sorted(scores,key=lambda key:(-scores[key],str(key)))
+    return ranked[:k] if k is not None else ranked[0]
 
 
 @measure('Nhân viên có nhiều ngày làm, mọi trạng thái đơn.', ('orders',),'name','argmax')

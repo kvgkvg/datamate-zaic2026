@@ -89,3 +89,27 @@ boundaries, canonical manifest loading, comparisons, identity, rankings,
 formatting, capability failures, and as-of state. The loader supports canonical
 Parquet and pickle manifests. The current environment lacks a Parquet backend;
 its real-file integration test exercises the canonical pickle fallback.
+
+TASK 13 adds optional structured comparisons and numeric lists. `compare_to`
+accepts `{"kind":"previous"}`, `same_period_last_year`, `before_tet`, `morning`,
+or `{"kind":"price_increase","n":14,"new_price":5200}`. Do not also supply
+`compare_period`. The price-effect target must be `qty_sold_base`; `period`
+selects the event date, and the engine expands the two inclusive N-day windows.
+An omitted price is allowed only when the selected product/period has one rise.
+Repeated rises to the same price select the first rise. Outside-data windows
+remain unanswerable. Relative `last_month`/`last_week` comparisons resolve from
+the target; explicit date-range comparisons keep their stated bounds.
+
+For multiple numbers, use `outputs: [{measure, period, filters}, ...]`. Each
+child inherits the parent period and filters; its optional filters are added.
+Results preserve the stated order. For consecutive periods, use
+`series: {measure, unit: "month"|"week"|"day", count, end, order: "asc"|"desc"}`.
+The end date identifies the final calendar period. Ascending order means oldest
+first. Month/week periods are complete calendar periods, with future records
+still hidden by as_of. Do not combine outputs/series with comparisons or group
+rankings; scalar child failures propagate. `stock_in_big_units` already returns
+`[whole large units, remainder in base units]`.
+
+Named popularity is base-unit quantity. `rank.by="code"` explicitly sorts a
+filter-only grouped list by canonical code ascending. Other measured rankings
+sort by criterion (descending by default), with canonical code ascending on ties.
