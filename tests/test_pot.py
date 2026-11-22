@@ -205,9 +205,26 @@ def solve(frames, as_of):
         self.assertEqual(repair_output(output), {'ok'})
         self.assertTrue(output.read_bytes().endswith(b'\n'))
 
+    def test_runner_stores_reasoning_separately_in_choice_order(self):
+        write_jsonl(self.folder / 'requests.jsonl', [dict(id='json', messages=[dict(role='user', content='Q')],
+                    temperature=0, max_tokens=8192, n=2, extra={})])
+        write_jsonl(self.folder / 'contexts.jsonl', [])
+        async def fake(request):
+            return dict(choices=[dict(index=1, message=dict(content='{"b":2}')),
+                                 dict(index=0, message=dict(content='{"a":1}', reasoning_content='private thought'))])
+        output = self.folder / 'out.jsonl'
+        with contextlib.redirect_stdout(io.StringIO()):
+            state = asyncio.run(run_batch(self.folder, output, complete=fake, retries=0))
+        self.assertEqual(state['completed'], 1)
+        record = read_jsonl(output)['json']
+        self.assertEqual(record['choices'], ['{"a":1}', '{"b":2}'])
+        self.assertEqual(record['reasoning'], ['private thought', None])
+        self.assertEqual(repair_output(output), {'json'})
+
     def test_all_cloud_transports_forward_generation_options_without_network(self):
         request = dict(messages=[dict(role='user', content='Q')], temperature=0, max_tokens=2048, n=1,
-                       extra={'chat_template_kwargs': {'enable_thinking': False}})
+                       extra={'chat_template_kwargs': {'enable_thinking': False},
+                              'structured_outputs': {'json': {'type': 'object'}}})
         response = dict(choices=[dict(index=0, message=dict(content='code'))], usage={})
         async def exercise(kind):
             if kind == 'openai':
@@ -239,6 +256,7 @@ def solve(frames, as_of):
                 args, kwargs = client.post.call_args
                 self.assertEqual(args[0], 'http://localhost:8000/v1/chat/completions')
                 self.assertEqual(kwargs['json']['chat_template_kwargs'], {'enable_thinking': False})
+                self.assertEqual(kwargs['json']['structured_outputs'], request['extra']['structured_outputs'])
                 self.assertEqual(kwargs['json']['model'], 'qwen3-14b')
                 self.assertEqual(kwargs['json']['max_tokens'], 2048)
         for kind in ('openai', 'aiohttp', 'httpx'):

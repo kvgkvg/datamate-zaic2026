@@ -5,6 +5,8 @@ from collections import Counter
 import json
 from pathlib import Path
 import re
+import hashlib
+import unicodedata
 
 from canon.builder import extra_names
 from canon.profile import DateRange, Mapping, Profile, Repair, Roles, Units, Values
@@ -20,8 +22,8 @@ All source columns must survive: map to one canonical field or extra with its RE
 description. Never invent dates, conversions, statuses, or capabilities. Think carefully.'''
 
 TASKS = {
-    'A': 'Classify EVERY source into canonical roles or other:<label>. Group split/year/month sources into logical tables. A combined order/line export may supply both orders and lines. List each logical table once. Use source.name exactly. header_row is a 1-based override ONLY when detection is wrong; year comes from sheet/source/README for yearless dates. Preserve domain-specific sources as other tables.',
-    'B': 'Map EVERY column in this source for this logical table. Set columns={source_name:{source_column:instruction}}. canonical field or extra. Include README descriptions for extra columns. Hints: kind, date_format (Python strptime), dayfirst, decimal; use qty for quantity-with-unit text. Mark semantic status/note/payment/channel/walkin on relevant extra columns. Unit conversion tables use product, unit, factor_to_base, parent_unit. Do not map two source columns to one canonical field.',
+    'A': 'Classify EVERY source group into canonical roles or other:<label>. Each group already unions identical normalized column sets; answer once per group using source.name exactly, never enumerate members. members uses templates with digit tuples substituted into {} slots. Group split/year/month sources into logical tables. A combined order/line export may supply both orders and lines. List each logical table once. header_row is a 1-based override ONLY when detection is wrong; year comes from sheet/source/README for yearless dates (member years in names are restored automatically). Preserve domain-specific sources as other tables.',
+    'B': 'Map EVERY column in this source group for this logical table. Answer once using source.name exactly; never enumerate members. members uses templates with digit tuples substituted into {} slots. Set columns={source_name:{source_column:instruction}}. canonical field or extra. Include README descriptions for extra columns. Hints: kind, date_format (Python strptime), dayfirst, decimal; use qty for quantity-with-unit text. Mark semantic status/note/payment/channel/walkin on relevant extra columns. Unit conversion tables use product, unit, factor_to_base, parent_unit. Do not map two source columns to one canonical field.',
     'C': 'Produce rules for this logical table. Enumerate value_maps for EVERY supplied distinct status/note/payment/channel/walkin value, keys are canonical fields or the supplied x_* names. Status targets: completed/cancelled/returned/delivering; payment targets: cash/transfer/ewallet/cod/debt/card/other; boolean targets: true/false. Note/channel text may remain unchanged. Define return_methods, walkin tokens, and fill_down canonical fields (include order_id for continuation rows). default_status ONLY if README explicitly warrants it. separate_return_table references a logical table name. No unknown-status fallback.',
     'D': 'Extract unit conversions from README as product/unit/factor_to_base triples. table references a mapped logical conversion table if present. chained=true when factors are relative to parent_unit rather than base. Include the base unit with factor 1 to terminate every chain. Product keys must match the exports (use * ONLY for explicitly global rules). quantities_are_base=true ONLY if README explicitly says sold quantities are already base quantities. Unknown conversions remain unknown.',
     'E': 'Extract first and last dates of the dataset from README, ISO YYYY-MM-DD. last is the data end date (Dữ liệu có đến hết...), not today. Unknown boundaries are null.',
@@ -47,8 +49,9 @@ def requests_for(shop, kind, key, context):
     for variant, n, temperature in [('sample', 3, .6), ('greedy', 1, 0)]:
         yield dict(id=json.dumps([shop, kind, key, variant], ensure_ascii=False, separators=(',', ':')),
                    messages=prefix + [dict(role='user', content=TASKS[kind] + '\nJSON schema: ' + schema_text)],
-                   temperature=temperature, max_tokens=4096, n=n,
-                   extra=dict(chat_template_kwargs=dict(enable_thinking=True), guided_json=schema))
+                   temperature=temperature, max_tokens=8192, n=n,
+                   extra=dict(chat_template_kwargs=dict(enable_thinking=True),
+                              structured_outputs=dict(json=schema)))
 
 
 def _canonical():
@@ -56,13 +59,53 @@ def _canonical():
             for name, model in TABLES.items()}
 
 
+def _column_key(column):
+    return ' '.join(unicodedata.normalize('NFKC', column).split()).casefold()
+
+
+def source_groups(sources):
+    """Stable shop-local groups; ambiguous normalized headers stay separate."""
+    buckets = {}
+    for source in sorted(sources, key=lambda s: s['name']):
+        columns = source['columns']
+        normalized = [_column_key(c) for c in columns]
+        key = tuple(sorted(normalized))
+        if len(set(normalized)) != len(columns):
+            key = ('ambiguous', source['name'])
+        buckets.setdefault(key, []).append(source)
+    groups = []
+    for members in buckets.values():
+        names = [s['name'] for s in members]
+        name = names[0] if len(names) == 1 else 'source_group_' + hashlib.sha256(
+            json.dumps(names, ensure_ascii=False).encode()).hexdigest()[:16]
+        groups.append(dict(name=name, members=members))
+    return groups
+
+
+def _member_summary(names):
+    """Compress numbered files/sheets losslessly by sharing digit-free templates."""
+    templates = {}
+    for name in names:
+        parts = re.split(r'(\d+)', name)
+        template = '{}'.join(parts[::2])
+        templates.setdefault(template, []).append(parts[1::2])
+    return [dict(template=template, values=values) for template, values in templates.items()]
+
+
+def _group_metadata(group):
+    members = group['members']
+    return dict(members[0], name=group['name'], n_rows=sum(s['n_rows'] for s in members),
+                member_count=len(members), members=_member_summary([s['name'] for s in members]))
+
+
 def compact_context(inventory):
     """Role selection needs all headers, not 15 repeated values per column."""
     return dict(sources=[dict(name=s['name'], n_rows=s['n_rows'], reader=s.get('reader', {}),
+                             member_count=s['member_count'], members=s['members'],
                              columns={c: dict(kind=stats['guessed_kind'], n_distinct=stats['n_distinct'],
                                               examples=stats['examples'][:1])
                                       for c, stats in s['column_stats'].items()})
-                         for s in inventory['sources']])
+                         for s in map(_group_metadata, source_groups(inventory['sources']))])
 
 
 def _values_context(profile, table, inventory, frames):
@@ -91,11 +134,15 @@ def prepare_stage(stage, inventories, profiles, directory, *, frames=None, repor
         readme = inventory['readme']
         context = dict(readme=readme)
         if stage == 'A':
-            records += list(requests_for(shop, 'A', '', dict(context, inventory=compact_context(inventory), canonical=_canonical())))
+            groups = source_groups(inventory['sources'])
+            for request in requests_for(shop, 'A', '', dict(context, inventory=compact_context(inventory), canonical=_canonical())):
+                request['source_groups'] = {g['name']: [s['name'] for s in g['members']] for g in groups}
+                records.append(request)
         elif stage == 'B':
             if not profile.tables:
                 raise ValueError(f'{shop}: collect A before B')
             for table in profile.tables:
+                metadata_sources = []
                 for source in table.sources:
                     metadata = next(s for s in inventory['sources'] if s['name'] == source.name)
                     # Header overrides need their corrected columns, not stale detected headers.
@@ -114,11 +161,18 @@ def prepare_stage(stage, inventories, profiles, directory, *, frames=None, repor
                                                      top15=[dict(value=v, count=int(n)) for v, n in top.items()])
                             metadata = dict(metadata, columns=list(corrected.columns),
                                             column_stats=stats)
+                    metadata_sources.append(metadata)
+                for group in source_groups(metadata_sources):
+                    metadata = _group_metadata(group)
                     metadata = dict(metadata, column_stats={column: dict(stats, top15=stats['top15'][:5], examples=stats['examples'][:3])
                                                             for column, stats in metadata['column_stats'].items()})
-                    records += list(requests_for(shop, 'B', [table.name, source.name],
-                                                dict(context, table=table.model_dump(), source=metadata,
-                                                     canonical=_canonical().get(table.role, _canonical()))))
+                    # Do not re-enumerate the table's monthly members in each mapping prompt.
+                    table_context = dict(name=table.name, role=table.role, description=table.description)
+                    for request in requests_for(shop, 'B', [table.name, group['name']],
+                                                dict(context, table=table_context, source=metadata,
+                                                     canonical=_canonical().get(table.role, _canonical()))):
+                        request['source_groups'] = {group['name']: {s['name']: s['columns'] for s in group['members']}}
+                        records.append(request)
         elif stage == 'C':
             for table in profile.tables:
                 if table.name not in profile.mappings:
@@ -161,7 +215,8 @@ def prepare_stage(stage, inventories, profiles, directory, *, frames=None, repor
 
 def _json(text):
     text = re.sub(r'^.*?</think>', '', text, flags=re.S).strip()
-    text = re.sub(r'^```(?:json)?\s*|\s*```$', '', text).strip()
+    text = text[text.index('{'):] if '{' in text else text
+    text = re.sub(r'\s*```$', '', text).strip()
     return json.loads(text)
 
 
@@ -180,7 +235,9 @@ def majority(samples):
         if actual and all(isinstance(v, dict) for v in actual):
             result = {}
             for key in sorted(set().union(*(v.keys() for v in actual))):
-                child = vote([v.get(key, missing) if isinstance(v, dict) else missing for v in values], path + '/' + key)
+                # Once an optional object wins presence, vote its fields among
+                # present objects; absent parents must not erase required fields.
+                child = vote([v.get(key, missing) for v in actual], path + '/' + key)
                 if child is not missing:
                     result[key] = child
             return result
@@ -203,8 +260,59 @@ def majority(samples):
     return vote(samples, ''), confidence
 
 
+def _align_roles(samples):
+    """Logical names are model-chosen; align votes by role and shared sources."""
+    components = []
+    def identities_for(table):
+        role = 'other' if table['role'].startswith('other:') else table['role']
+        return {(role, s['name']) for s in table['sources']}
+    for sample in samples:
+        for table in sample['tables']:
+            identities = identities_for(table)
+            overlaps = [c for c in components if c['identities'] & identities]
+            merged = dict(identities=set(identities), name=table['name'])
+            for component in overlaps:
+                merged['identities'].update(component['identities'])
+                components.remove(component)
+            components.append(merged)
+    used = set()
+    for component in components:
+        name = component['name']
+        while name in used:
+            name += '_union'
+        component['name'] = name
+        used.add(name)
+    aligned = []
+    for sample in samples:
+        tables = {}
+        for table in sample['tables']:
+            identities = identities_for(table)
+            name = next(c['name'] for c in components if c['identities'] & identities)
+            target = tables.setdefault(name, dict(table, name=name, sources=[]))
+            target['sources'] = list({s['name']: s for s in target['sources'] + table['sources']}.values())
+        aligned.append(dict(tables=list(tables.values())))
+    return aligned
+
+
+def _cover_roles(combined, samples, confidence):
+    """A source must be assigned even when votes split across optional roles."""
+    selected = {s['name'] for t in combined['tables'] for s in t['sources']}
+    expected = {s['name'] for sample in samples for t in sample['tables'] for s in t['sources']}
+    for name in sorted(expected - selected):
+        candidates = [t for sample in samples for t in sample['tables'] if any(s['name'] == name for s in t['sources'])]
+        counts = Counter(t['role'] for t in candidates)
+        winner = next(t for t in reversed(candidates) if counts[t['role']] == max(counts.values()))
+        source = next(s for s in winner['sources'] if s['name'] == name)
+        target = next((t for t in combined['tables'] if t['name'] == winner['name']), None)
+        if target is None:
+            target = dict(winner, sources=[])
+            combined['tables'].append(target)
+        target['sources'].append(source)
+        confidence[f'/sources/{name}/role'] = counts[winner['role']] / len(samples)
+
+
 def collect_stage(requests_path, responses_path, profiles, inventories):
-    """Require all four valid samples before updating any cached shop profile."""
+    """Vote parseable samples, recording failures without mutating caller profiles."""
     requests = read_jsonl(requests_path)
     responses = read_jsonl(responses_path)
     if set(responses) != set(requests):
@@ -215,17 +323,57 @@ def collect_stage(requests_path, responses_path, profiles, inventories):
         texts = responses[request_id]['choices']
         if len(texts) != request['n']:
             raise ValueError(f'{request_id}: expected {request["n"]} choices')
-        samples = [MODELS[kind].model_validate(_json(t)).model_dump() for t in texts]
+        samples = []
+        for text in texts:
+            try:
+                sample = MODELS[kind].model_validate(_json(text)).model_dump()
+                if kind == 'A':
+                    # Older responses occasionally changed only source-name case.
+                    names = list(request.get('source_groups', {})) or [s['name'] for s in inventories[shop]['sources']]
+                    aliases = {}
+                    for name in names:
+                        aliases.setdefault(_column_key(name), []).append(name)
+                    for table in sample['tables']:
+                        for source in table['sources']:
+                            if source['name'] not in names:
+                                matches = aliases.get(_column_key(source['name']), [])
+                                if len(matches) != 1:
+                                    raise ValueError('Unknown source')
+                                source['name'] = matches[0]
+                samples.append(sample)
+            except (ValueError, TypeError):
+                continue
         groups.setdefault((shop, kind, json.dumps(key)), {})[variant] = samples
     # Work on copies: failed validation must not mutate caller profiles.
     updated = {shop: p.model_copy(deep=True) for shop, p in profiles.items()}
     for (shop, kind, encoded_key), variants in groups.items():
         profile = updated.setdefault(shop, Profile(shop=shop))
         key = json.loads(encoded_key)
-        combined, confidence = majority(variants['sample'] + variants['greedy'])
+        samples = variants['sample'] + variants['greedy']
+        if not samples:
+            raise ValueError(f'{shop}/{kind}/{key}: zero samples parse')
+        if kind == 'A':
+            samples = _align_roles(samples)
+        combined, confidence = majority(samples)
+        if kind == 'A':
+            _cover_roles(combined, samples, confidence)
         result = MODELS[kind].model_validate(combined)
         profile.confidence.update({f'{kind}/{encoded_key}{field}': ratio for field, ratio in confidence.items()})
+        profile.confidence[f'{kind}/{encoded_key}/@unparseable'] = sum(
+            requests[request_id]['n'] for request_id in requests
+            if json.loads(request_id)[:3] == [shop, kind, key]) - len(samples)
+        original_id = json.dumps([shop, kind, key, 'greedy'], ensure_ascii=False, separators=(',', ':'))
+        group_members = requests[original_id].get('source_groups', {})
         if kind == 'A':
+            for table in result.tables:
+                expanded = {}
+                for source in table.sources:
+                    members = group_members.get(source.name, [source.name])
+                    for member in members:
+                        years = set(re.findall(r'(?<!\d)((?:19|20)\d{2})(?!\d)', member))
+                        year = int(next(iter(years))) if len(members) > 1 and len(years) == 1 else source.year
+                        expanded[member] = source.model_copy(update=dict(name=member, year=year))
+                table.sources = list(expanded.values())
             source_names = {s['name'] for s in inventories[shop]['sources']}
             selected = {s.name for t in result.tables for s in t.sources}
             if selected != source_names or len({t.name for t in result.tables}) != len(result.tables):
@@ -235,7 +383,21 @@ def collect_stage(requests_path, responses_path, profiles, inventories):
             table_name, source_name = key
             if set(result.columns) != {source_name}:
                 raise ValueError('B must map exactly the requested source')
-            profile.mappings.setdefault(table_name, Mapping(columns={})).columns.update(result.columns)
+            columns = result.columns[source_name]
+            members = group_members.get(source_name)
+            if members is None:  # Legacy per-source requests/responses remain collectable.
+                expanded = result.columns
+            else:
+                normalized = {_column_key(c): hint for c, hint in columns.items()}
+                expanded = {}
+                for member, headers in members.items():
+                    if set(columns) == set(headers):
+                        expanded[member] = columns
+                    elif len(normalized) == len(columns) and set(normalized) == {_column_key(c) for c in headers}:
+                        expanded[member] = {c: normalized[_column_key(c)] for c in headers}
+                    else:
+                        raise ValueError(f'{shop}/{member}: B must map every source column')
+            profile.mappings.setdefault(table_name, Mapping(columns={})).columns.update(expanded)
         elif kind == 'C':
             if set(result.rules) != {key}:
                 raise ValueError('C must return exactly the requested logical table')

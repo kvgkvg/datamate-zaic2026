@@ -17,11 +17,12 @@ import pandas as pd
 
 from canon.builder import build, build_shop, extra_names, load_tables, number, parse_date, save_tables
 from canon.profile import Column, Mapping, Profile, Rules
-from canon.profiler import collect_stage, load_profile, majority, prepare_stage, save_profile
+from canon.profiler import collect_stage, compact_context, load_profile, majority, prepare_stage, save_profile, source_groups
 from canon.run import main
 from canon.schema import Order, TABLES
 from canon.validate import validate, write_report
 from llm.remote_runner import run_batch
+from llm.batch import write_jsonl
 from scripts.common import read_jsonl
 from scripts.inventory import build_inventory, compact_inventory, load_inventory, read_shop
 
@@ -60,15 +61,21 @@ class CanonTests(unittest.TestCase):
     def fake(self, repairs=None):
         async def complete(request):
             shop, kind, key, variant = json.loads(request['id'])
-            self.assertEqual(request['max_tokens'], 4096)
+            self.assertEqual(request['max_tokens'], 8192)
             self.assertTrue(request['extra']['chat_template_kwargs']['enable_thinking'])
-            self.assertIn('guided_json', request['extra'])
+            self.assertIn('json', request['extra']['structured_outputs'])
+            self.assertNotIn('guided_json', request['extra'])
             profile = self.fixtures[shop]
             if kind == 'A':
                 result = dict(tables=[t.model_dump() for t in profile.tables])
+                names = {s['name']: g['name'] for g in source_groups(self.inventories[shop]['sources']) for s in g['members']}
+                for table in result['tables']:
+                    table['sources'] = list({names[s['name']]: dict(s, name=names[s['name']]) for s in table['sources']}.values())
             elif kind == 'B':
                 table, source = key
-                result = dict(columns={source: {k: v.model_dump() for k, v in profile.mappings[table].columns[source].items()}})
+                members = [s for s in self.inventories[shop]['sources'] if s['name'] in profile.mappings[table].columns]
+                member = next(g['members'][0]['name'] for g in source_groups(members) if g['name'] == source)
+                result = dict(columns={source: {k: v.model_dump() for k, v in profile.mappings[table].columns[member].items()}})
             elif kind == 'C':
                 result = dict(rules={key: profile.rules.get(key, {}).model_dump() if key in profile.rules else {}})
                 context = json.loads(request['messages'][1]['content'])
@@ -89,7 +96,7 @@ class CanonTests(unittest.TestCase):
                 if kind == 'B' and variant == 'sample' and i == 0:
                     # One disagreeing leaf, three matching leaves; must vote per field.
                     next(iter(value['columns'][key[1]].values()))['dayfirst'] = False
-                choices.append(dict(index=i, message=dict(content='<think>offline reasoning</think>\n' + json.dumps(value))))
+                choices.append(dict(index=i, message=dict(content=json.dumps(value), reasoning_content='offline reasoning')))
             return dict(choices=choices, usage={})
         return complete
 
@@ -210,6 +217,126 @@ class CanonTests(unittest.TestCase):
         result, confidence = majority(units)
         self.assertEqual(result['conversions'][0]['factor_to_base'], 2)
         self.assertIn(.75, confidence.values())
+
+    def test_collect_skips_bad_samples_and_rejects_zero_without_mutation(self):
+        self.cli('A')
+        self.run_fake_stage('A')
+        folder = self.artifacts / 'profiler/A'
+        responses = read_jsonl(folder / 'responses.jsonl')
+        shop = 'fixture_split'
+        sample_id = json.dumps([shop, 'A', '', 'sample'], separators=(',', ':'))
+        greedy_id = json.dumps([shop, 'A', '', 'greedy'], separators=(',', ':'))
+        responses[sample_id]['choices'][0] = '<think>cut off'
+        responses[sample_id]['choices'][1] = '{"tables":'
+        responses[greedy_id]['choices'] = ['<think>reason</think>Here is the JSON:\n```json\n' + responses[sample_id]['choices'][2] + '\n```']
+        write_jsonl(folder / 'responses.jsonl', responses.values())
+        updated = collect_stage(folder / 'requests.jsonl', folder / 'responses.jsonl', self.fixtures, self.inventories)
+        self.assertEqual(updated[shop].confidence['A/""/@unparseable'], 2)
+        expected = {s['name'] for s in self.inventories[shop]['sources']}
+        self.assertEqual({s.name for t in updated[shop].tables for s in t.sources}, expected)
+        responses[greedy_id]['choices'] = ['invalid']
+        write_jsonl(folder / 'responses.jsonl', responses.values())
+        # A remaining stochastic sample suffices even when greedy cannot parse.
+        collect_stage(folder / 'requests.jsonl', folder / 'responses.jsonl', self.fixtures, self.inventories)
+        responses[sample_id]['choices'] = ['invalid'] * 3
+        write_jsonl(folder / 'responses.jsonl', responses.values())
+        before = {k: v.model_dump() for k, v in self.fixtures.items()}
+        with self.assertRaisesRegex(ValueError, 'zero samples parse'):
+            collect_stage(folder / 'requests.jsonl', folder / 'responses.jsonl', self.fixtures, self.inventories)
+        self.assertEqual(before, {k: v.model_dump() for k, v in self.fixtures.items()})
+
+    def test_b_cli_loads_raw_frames_only_for_header_corrections(self):
+        for shop, profile in self.fixtures.items():
+            save_profile(profile, self.artifacts / 'profiles' / f'{shop}.json')
+        with patch('canon.run.read_shop', wraps=read_shop) as read:
+            self.cli('B')
+            read.assert_not_called()
+        profile = self.fixtures['fixture_split'].model_copy(deep=True)
+        profile.tables[0].sources[0].header_row = 2
+        save_profile(profile, self.artifacts / 'profiles' / f'{profile.shop}.json')
+        with patch('canon.run.read_shop', wraps=read_shop) as read:
+            self.cli('B')
+            read.assert_called_once_with(self.folders[profile.shop])
+
+    def test_group_normalization_order_rows_and_mapping_expansion(self):
+        shop = 'fixture_split'
+        inventory = json.loads(json.dumps(self.inventories[shop]))
+        members = [s for s in inventory['sources'] if s['name'].startswith('items_')]
+        self.assertEqual(len(members), 2)
+        original = members[1]['columns']
+        renamed = ['  ' + c.upper() + '  ' for c in original]
+        members[1]['columns'] = list(reversed(renamed))
+        members[1]['column_stats'] = {new: members[1]['column_stats'][old] for old, new in zip(original, renamed)}
+        inventory['sources'] = members
+        grouped = source_groups(members)
+        self.assertEqual(grouped, source_groups(list(reversed(members))))
+        self.assertEqual(len(grouped), 1)
+        context = compact_context(inventory)['sources']
+        self.assertEqual(len(context), 1)
+        self.assertEqual(context[0]['n_rows'], sum(s['n_rows'] for s in members))
+        self.assertEqual(context[0]['member_count'], 2)
+        profile = self.fixtures[shop].model_copy(deep=True)
+        profile.tables = [t for t in profile.tables if t.name == 'items']
+        folder = self.root / 'grouped'
+        path = prepare_stage('B', {shop: inventory}, {shop: profile}, folder)
+        requests = read_jsonl(path)
+        self.assertEqual(len(requests), 2)  # sample + greedy for the entire group
+        group_name = grouped[0]['name']
+        mapping = profile.mappings['items'].columns['items_1.csv']
+        answer = json.dumps(dict(columns={group_name: {c: hint.model_dump() for c, hint in mapping.items()}}))
+        write_jsonl(folder / 'responses.jsonl', [dict(id=k, choices=[answer] * row['n']) for k, row in requests.items()])
+        collected = collect_stage(path, folder / 'responses.jsonl', {shop: profile}, {shop: inventory})[shop]
+        expanded = collected.mappings['items'].columns
+        self.assertEqual(set(expanded['items_2.csv']), set(renamed))
+        for old, new in zip(original, renamed):
+            self.assertEqual(expanded['items_2.csv'][new], mapping[old])
+
+    def test_group_role_expansion_restores_member_years_and_aligns_names(self):
+        shop = 'monthly'
+        metadata = self.inventories['fixture_split']['sources'][0]
+        inventory = dict(readme='', sources=[dict(metadata, name=f'ledger.xlsx::Month 01-{year}') for year in (2025, 2026)])
+        folder = self.root / 'monthly'
+        path = prepare_stage('A', {shop: inventory}, {}, folder)
+        group = source_groups(inventory['sources'])[0]['name']
+        responses = []
+        for key, request in read_jsonl(path).items():
+            choices = []
+            for i in range(request['n']):
+                name = 'greedy' if json.loads(key)[-1] == 'greedy' else f'label_{i}'
+                choices.append(json.dumps(dict(tables=[dict(name=name, role='other:' + name, sources=[dict(name=group)])])))
+            responses.append(dict(id=key, choices=choices))
+        write_jsonl(folder / 'responses.jsonl', responses)
+        profile = collect_stage(path, folder / 'responses.jsonl', {}, {shop: inventory})[shop]
+        self.assertEqual(len(profile.tables), 1)
+        self.assertEqual(profile.tables[0].name, 'greedy')
+        self.assertEqual([s.year for s in profile.tables[0].sources], [2025, 2026])
+
+    def test_optional_object_vote_keeps_required_fields(self):
+        samples = [dict(tables=[]), dict(tables=[]),
+                   dict(tables=[dict(name='optional', role='stock')]),
+                   dict(tables=[dict(name='optional', role='other:snapshot')])]
+        result, _ = majority(samples)
+        self.assertEqual(result['tables'], [dict(name='optional', role='other:snapshot')])
+
+    def test_source_role_split_keeps_coverage_and_normalizes_legacy_case(self):
+        shop = 'split_vote'
+        metadata = self.inventories['fixture_split']['sources'][0]
+        inventory = dict(readme='', sources=[dict(metadata, name='Ledger.CSV')])
+        folder = self.root / 'split_vote'
+        path = prepare_stage('A', {shop: inventory}, {}, folder)
+        responses = []
+        for key, request in read_jsonl(path).items():
+            if json.loads(key)[-1] == 'sample':
+                choices = [json.dumps(dict(tables=[dict(name=role, role=role, sources=[dict(name='ledger.csv')])]))
+                           for role in ('orders', 'products', 'stock')]
+            else:
+                choices = ['truncated']
+            responses.append(dict(id=key, choices=choices))
+        write_jsonl(folder / 'responses.jsonl', responses)
+        profile = collect_stage(path, folder / 'responses.jsonl', {}, {shop: inventory})[shop]
+        self.assertEqual([(t.role, [s.name for s in t.sources]) for t in profile.tables], [('stock', ['Ledger.CSV'])])
+        self.assertEqual(profile.confidence['A/""/sources/Ledger.CSV/role'], 1 / 3)
+        self.assertEqual(profile.confidence['A/""/@unparseable'], 1)
 
     def test_full_distinct_values_and_stale_responses_guard(self):
         shop = 'fixture_returns'

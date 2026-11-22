@@ -6,6 +6,7 @@ Transport preference: openai, aiohttp, httpx. No package installation is needed.
 """
 from __future__ import annotations
 
+TIMEOUT = float(__import__("os").environ.get("RUNNER_TIMEOUT", "1800"))
 import argparse
 import asyncio
 import json
@@ -61,13 +62,13 @@ class Transport:
             except ImportError:
                 import httpx
                 self.kind = 'httpx'
-                self.client = httpx.AsyncClient(timeout=180)
+                self.client = httpx.AsyncClient(timeout=TIMEOUT)
             else:
                 self.kind = 'aiohttp'
-                self.client = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=180))
+                self.client = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=TIMEOUT))
         else:
             self.kind = 'openai'
-            self.client = AsyncOpenAI(base_url=self.base_url, api_key='EMPTY', timeout=180, max_retries=0)
+            self.client = AsyncOpenAI(base_url=self.base_url, api_key='EMPTY', timeout=TIMEOUT, max_retries=0)
 
     async def __call__(self, request):
         options = {key: request[key] for key in ('messages', 'temperature', 'max_tokens', 'n')}
@@ -156,6 +157,9 @@ async def run_batch(in_dir, out_path, concurrency=64, retries=3, *, complete=Non
                             if len(texts) != row['n'] or not all(isinstance(t, str) and t.strip() for t in texts):
                                 raise ValueError('missing or empty model choices')
                             record = dict(id=row['id'], choices=texts, usage=result.get('usage') or {})
+                            reasoning = [choice['message'].get('reasoning_content') for choice in choices]
+                            if any(value is not None for value in reasoning):
+                                record['reasoning'] = reasoning
                             encoded = json.dumps(record, ensure_ascii=False, allow_nan=False) + '\n'
                         except Exception as exc:
                             if attempt < retries:

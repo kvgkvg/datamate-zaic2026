@@ -85,7 +85,15 @@ def main(argv=None):
         if failed:
             raise SystemExit('Validation failures recorded; prepare stage repair.')
     else:
-        frames = {shop: read_shop(shop_folder(args.data_root, inventory)) for shop, inventory in inventories.items()} if args.stage in ('B', 'C') else None
+        frames = None
+        if args.stage in ('B', 'C'):
+            frames = {}
+            for shop, inventory in inventories.items():
+                detected = {s['name']: s.get('reader', {}).get('header_row') for s in inventory['sources']}
+                needs_headers = any(s.header_row is not None and s.header_row != detected[s.name]
+                                    for table in profiles[shop].tables for s in table.sources)
+                if args.stage == 'C' or needs_headers:
+                    frames[shop] = read_shop(shop_folder(args.data_root, inventory))
         reports = None
         if args.stage == 'repair':
             reports = {shop: json.loads((profiles_dir / f'{shop}.report.json').read_text()) for shop in inventories}

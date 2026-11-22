@@ -96,43 +96,37 @@ print('extracted into', {dest!r}, sorted(os.listdir({dest!r})))""")
         raise RuntimeError('Remote extraction failed')
 
 
-def pull(remote_path: str, local_path: str, chunk_mb=5):
-    """Download a fixed-size snapshot, with ~5 MB raw base64 chunks and atomic replace."""
+def pull(remote_path: str, local_path: str, chunk_mb=4):
+    """Download via gzip + base64 printed as short lines between markers (stdout-safe)."""
+    import gzip, re
     from pathlib import Path
-    chunk_size = int(chunk_mb * 2**20)
-    if chunk_size < 1:
-        raise ValueError('chunk_mb must represent at least one byte')
-    marker = '__DATAMATE_PULL__'
+    B, E = '__DM_BEGIN__', '__DM_END__'
 
     def capture(code):
         ok, output = run(code, echo=False)
         if not ok:
-            raise RuntimeError(f'Remote read failed: {remote_path}')
-        records = [line[len(marker):] for line in output.splitlines() if line.startswith(marker)]
-        if len(records) != 1:
-            raise RuntimeError('Expected exactly one download record')
-        return records[0]
+            raise RuntimeError(f'Remote read failed: {remote_path}: {output[-500:]}')
+        if B not in output or E not in output:
+            raise RuntimeError('download markers missing')
+        body = output.split(B, 1)[1].split(E, 1)[0]
+        return re.sub(r'[^A-Za-z0-9+/=]', '', body)
 
-    size = int(capture(f"import os\nprint({marker!r}+str(os.path.getsize({str(remote_path)!r})))"))
+    ok, out = run(f"import os\nprint('SIZE', os.path.getsize({str(remote_path)!r}))", echo=False)
+    size = int(out.split('SIZE', 1)[1].split()[0])
+    chunk = int(chunk_mb * 2**20)
     destination = Path(local_path)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_name(destination.name + '.part')
-    try:
-        with temporary.open('wb') as stream:
-            for offset in range(0, size, chunk_size):
-                count = min(chunk_size, size - offset)
-                encoded = capture(f"import base64\nwith open({str(remote_path)!r},'rb') as f:\n"
-                                  f"    f.seek({offset})\n    print({marker!r}+base64.b64encode(f.read({count})).decode())")
-                data = base64.b64decode(encoded, validate=True)
-                if len(data) != count:
-                    raise RuntimeError('Remote file changed or download was truncated')
-                stream.write(data)
-        temporary.replace(destination)
-    finally:
-        if temporary.exists():
-            temporary.unlink()
-    return destination
-
+    tmp = destination.with_name(destination.name + '.part')
+    with tmp.open('wb') as stream:
+        for offset in range(0, size, chunk):
+            enc = capture(
+                f"import base64,gzip,textwrap\nwith open({str(remote_path)!r},'rb') as f:\n"
+                f"    f.seek({offset}); d=f.read({chunk})\n"
+                f"print({B!r}); print('\\n'.join(textwrap.wrap(base64.b64encode(gzip.compress(d)).decode(), 76))); print({E!r})")
+            stream.write(gzip.decompress(base64.b64decode(enc)))
+            print(f'pulled {min(offset + chunk, size)}/{size}', file=sys.stderr)
+    tmp.replace(destination)
+    return str(destination)
 
 def sh(cmd: str):
     ok, output = run(f"import subprocess\nr=subprocess.run({cmd!r},shell=True,capture_output=True,text=True)\n"
