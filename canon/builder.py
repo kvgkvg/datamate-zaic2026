@@ -247,7 +247,8 @@ def _mapped(profile, table, frames, metrics):
                     parsed = values.map(aliases)
             nonempty = values.map(present)
             success = parsed.map(present)
-            if hint.field == 'extra' and hint.semantic == 'status' and 'status' not in targets:
+            if (hint.field == 'extra' and hint.semantic == 'status' and 'status' not in targets
+                    and kind not in ('number', 'money', 'qty', 'date', 'bool')):
                 out['status'] = parsed
             if hint.field != 'extra':
                 metrics.append(dict(table=table.name, source=source.name, column=column, field=target,
@@ -308,6 +309,12 @@ def _statuses(frame, rules):
     if not has_status:
         frame['status'] = None
     frame['status'] = frame['status'].astype(object)
+    if rules:
+        # Status may have been promoted from a semantic extra column, whose
+        # source mapping used its x_* target rather than the canonical name.
+        mapping = rules.value_maps.get('status', {})
+        frame['status'] = frame['status'].map(
+            lambda v: mapping.get(str(v).strip(), v) if present(v) else None).astype(object)
     layer = pd.Series(None, index=frame.index, dtype=object)
     mapped = frame['status'].isin(statuses)
     layer.loc[mapped] = 'value_map'
@@ -483,6 +490,11 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame]):
                     warnings.append(dict(table=table.name, kind='missing_order_id', rows=int(missing.sum())))
                     frame = frame.loc[~missing].copy()
             rules = profile.rules.get(table.name)
+            if table.role in ('sales', 'lines'):
+                # Rulebook section 8: headers belong to the whole order, even
+                # when the export repeats its id or Stage C omitted fill_down.
+                headers = [c for c in TABLES['orders'].model_fields if c != 'order_id' and c in frame]
+                frame[headers] = frame.groupby('order_id', sort=False)[headers].ffill()
             if table.role in ('sales', 'lines', 'orders') and rules:
                 _statuses(frame, rules)
                 if rules.walkin_field and rules.walkin_field in frame:
@@ -525,6 +537,15 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame]):
     for role, id_field, name_field in [('lines', 'product_id', 'product_name')]:
         _enrich(tables, role, 'products', id_field, name_field, 'product_id', 'name',
                 dict(product_id='product_id', product_name='name', base_unit='base_unit'))
+    if 'lines' in tables:
+        lines = tables['lines']
+        matched = lines.get('_join_products', pd.Series(False, index=lines.index))
+        names = lines.get('product_name', pd.Series(None, index=lines.index, dtype=object))
+        service = names.map(_status_text).str.contains(
+            r'\b(?:voucher|diem|phi ship|phi giao|phi phuc vu)\b', regex=True)
+        negative = lines.get('line_amount', pd.Series(float('nan'), index=lines.index)).lt(0)
+        flagged = lines.get('is_non_goods', pd.Series(False, index=lines.index)).eq(True)
+        lines['is_non_goods'] = flagged | (~matched & (negative | service))
     _enrich(tables, 'orders', 'customers', 'customer_id', 'customer_name', 'customer_id', 'name',
             dict(customer_id='customer_id', customer_name='name', customer_phone='phone', customer_group='group'))
     factors = _conversion_factors(profile, tables, warnings)
@@ -615,7 +636,10 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame]):
                     frame['returned_qty'] = [max(abs(r['returned_qty']) if present(r.get('returned_qty')) else 0,
                                                  amounts.get(tuple(r[k] for k in keys), 0)) for r in frame.to_dict('records')]
             if 'separate_return_table' not in rules.return_methods and '_status_layer' in frame:
-                returned &= frame['_status_layer'].isin(['default', 'unresolved', 'return_detection'])
+                # Negative quantities are physical return evidence even when
+                # an inherited header says the original sale was completed.
+                negative = frame['qty'].lt(0) if 'negative_qty' in rules.return_methods and 'qty' in frame else False
+                returned &= frame['_status_layer'].isin(['default', 'unresolved', 'return_detection']) | negative
             returned &= source_mask
             if 'orders' in tables and 'order_id' in frame:
                 orders = tables['orders']
@@ -651,7 +675,9 @@ def coerce_schema(frame, role):
         values = stored[column]
         if column in fields and column in NUMBERS:
             parsed = values.map(number)
-            stored[column] = pd.array(parsed.map(lambda v: v if v is None or column != 'line_no' or v == int(v) else None), dtype='Int64' if column == 'line_no' else 'Float64')
+            if column == 'line_no':
+                parsed = parsed.map(lambda v: int(v) if present(v) and math.isfinite(v) and v == int(v) else None)
+            stored[column] = pd.array(parsed, dtype='Int64' if column == 'line_no' else 'Float64')
         elif column in fields and column in DATES:
             stored[column] = pd.to_datetime(values.map(parse_date), errors='coerce')
         elif column in fields and column in BOOLEANS:

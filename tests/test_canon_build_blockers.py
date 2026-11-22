@@ -4,7 +4,7 @@ import unittest
 import pandas as pd
 
 from canon.builder import build
-from canon.profile import Profile
+from canon.profile import Profile, Rules, Source
 from canon.validate import validate
 
 
@@ -16,6 +16,101 @@ def profile(fields, role='sales', rules=None, units=None):
 
 
 class BuildBlockersTests(unittest.TestCase):
+    def test_order_headers_inherit_without_fill_down_rules(self):
+        from canon.schema import Order
+        # Exercise every header, including dates, booleans and monetary values.
+        headers = {f: ('2026-01-01' if f in ('order_date', 'order_ts', 'due_date') else
+                       True if f.startswith('is_') else
+                       10 if f in ('goods_total', 'order_discount', 'shipping_fee', 'payable_total',
+                                   'paid_at_order', 'debt_remaining_at_end') else
+                       'completed' if f == 'status' else 'cash' if f == 'payment_method' else 'header')
+                   for f in Order.model_fields if f != 'order_id'}
+        p = profile({f: f for f in ['order_id', 'qty', *headers]})
+        for role in ('sales', 'lines'):
+            p.tables[0].role = role
+            for with_rules in (True, False):
+                p.rules = {'book': Rules()} if with_rules else {}
+                p = Profile.model_validate(p.model_dump())
+                rows = [dict(order_id='A', qty=1, **headers), dict(order_id='', qty=2),
+                        dict(order_id='A', qty=3), dict(order_id='B', qty=4)]
+                tables, _ = build(p, {'source': pd.DataFrame(rows)})
+                lines = tables['lines']
+                self.assertEqual(lines['order_id'].tolist(), ['A', 'A', 'A', 'B'])
+                for field in headers:
+                    self.assertTrue(lines.loc[:2, field].eq(lines.loc[0, field]).all(), field)
+                    if field != 'status':
+                        self.assertTrue(pd.isna(lines.loc[3, field]), field)
+                self.assertEqual(tables['orders']['status'].tolist(), ['completed', 'completed'])
+
+    def test_negative_quantity_marks_entire_order_returned(self):
+        p = profile({'ID': 'order_id', 'Qty': 'qty', 'State': 'status'},
+                    rules=dict(return_methods=['negative_qty']))
+        tables, _ = build(p, {'source': pd.DataFrame({
+            'ID': ['A', '', '', 'B'], 'Qty': [1, -1, 2, 1],
+            'State': ['completed', None, None, 'completed']})})
+        self.assertEqual(tables['orders']['status'].tolist(), ['returned', 'completed'])
+
+    def test_generic_non_goods_require_no_catalogue_match(self):
+        p = profile({f: f for f in ['order_id', 'product_name', 'line_amount', 'qty']},
+                    units=dict(quantities_are_base=True))
+        p.tables.append(p.tables[0].model_copy(update={'name': 'catalogue', 'role': 'products',
+                                                    'sources': [Source(name='catalogue')]}))
+        p = Profile.model_validate(dict(p.model_dump(), mappings=dict(p.model_dump()['mappings'],
+            catalogue=dict(columns={'catalogue': {'name': dict(field='name', description='')}}))))
+        names = ['Voucher', 'Dùng 25 điểm', 'Phí ship', 'Phí giao hàng', 'Phí phục vụ',
+                 'Adjustment', 'Voucher product', 'Ordinary missing qty']
+        data = pd.DataFrame(dict(order_id=[str(i) for i in range(8)], product_name=names,
+                                 line_amount=[10, 10, 10, 10, 10, -10, -10, 10],
+                                 qty=[None] * 6 + [1, None]))
+        tables, d = build(p, {'source': data, 'catalogue': pd.DataFrame({'name': ['Voucher product']})})
+        self.assertEqual(tables['lines']['is_non_goods'].tolist(), [True] * 6 + [False, False])
+        check = next(c for c in validate(p, tables, d)['checks'] if c['name'] == 'qty_base_availability')
+        self.assertEqual((check['matched'], check['total']), (1, 2))
+        # The same tokens work without an available catalogue.
+        p.tables = p.tables[:1]
+        tables, _ = build(p, {'source': data})
+        self.assertTrue(tables['lines']['is_non_goods'].iloc[:7].all())
+
+    def test_semantic_extra_status_uses_canonical_value_map(self):
+        p = profile({'ID': 'order_id', 'Outcome': 'extra', 'Qty': 'qty'},
+                    rules=dict(value_maps={'status': {'picked up': 'completed', 'void': 'cancelled'}}))
+        p.mappings['book'].columns['source']['Outcome'].semantic = 'status'
+        tables, d = build(p, {'source': pd.DataFrame({
+            'ID': ['A', '', 'B', 'C'], 'Outcome': ['picked up', None, 'void', 'unknown'],
+            'Qty': [1, 2, 1, 1]})})
+        self.assertEqual(tables['orders']['status'].tolist(), ['completed', 'cancelled', 'unknown'])
+        self.assertEqual(d['status_layers'], {'value_map': 2, 'unresolved': 1})
+        self.assertFalse(validate(p, tables, d)['passed'])
+
+    def test_numeric_extra_status_hint_does_not_promote_money(self):
+        p = profile({'ID': 'order_id', 'Discount': 'extra', 'Qty': 'qty', 'State': 'status'})
+        p.mappings['book'].columns['source'].pop('State')
+        hint = p.mappings['book'].columns['source']['Discount']
+        hint.semantic, hint.kind = 'status', 'money'
+        tables, d = build(p, {'source': pd.DataFrame({
+            'ID': ['A', ''], 'Discount': ['10,000', None], 'Qty': [1, 2]})})
+        self.assertEqual(tables['orders']['status'].tolist(), ['completed'])
+        self.assertEqual(tables['lines']['x_discount'].dropna().tolist(), [10000])
+        self.assertTrue(validate(p, tables, d)['passed'])
+        # A real unknown canonical status must still fail validation.
+        p.mappings['book'].columns['source']['Discount'].field = 'status'
+        tables, d = build(p, {'source': pd.DataFrame({
+            'ID': ['A'], 'Discount': ['10,000'], 'Qty': [1]})})
+        self.assertFalse(validate(p, tables, d)['passed'])
+
+    def test_nullable_line_numbers_save_without_nan_integer_cast(self):
+        from canon.builder import coerce_schema, save_tables, load_tables
+        import tempfile
+        frame = pd.DataFrame({'order_id': ['A'] * 6,
+                              'line_no': [1, None, float('nan'), 2.5, float('inf'), '3']})
+        stored = coerce_schema(frame, 'lines')
+        self.assertEqual(stored['line_no'].dropna().tolist(), [1, 3])
+        self.assertEqual(str(stored['line_no'].dtype), 'Int64')
+        with tempfile.TemporaryDirectory() as folder:
+            save_tables({'lines': stored}, {}, profile({'Qty': 'qty'}), folder)
+            tables, _ = load_tables(folder)
+            self.assertEqual(tables['lines']['line_no'].dropna().tolist(), [1, 3])
+
     def test_literal_vietnamese_date_format_is_applied_before_normalizing(self):
         p = profile({'Date': 'order_date'})
         p.mappings['book'].columns['source']['Date'].date_format = '%d thg %m %Y'
@@ -167,8 +262,8 @@ class BuildBlockersTests(unittest.TestCase):
                              'Memo': ['', '', '', '', '', '', 'routine'], 'Qty': [-1, 1, 1, 1, 1, -1, 1]})
         tables, d = build(p, {'source': data})
         self.assertEqual(tables['orders']['status'].tolist(),
-                         ['completed', 'cancelled', 'returned', 'delivering', 'completed', 'returned', 'completed'])
-        self.assertEqual(d['status_layers'], dict(lexicon=4, value_map=1, return_detection=1, default=1))
+                         ['returned', 'cancelled', 'returned', 'delivering', 'completed', 'returned', 'completed'])
+        self.assertEqual(d['status_layers'], dict(lexicon=4, return_detection=2, default=1))
 
     def test_schema_coercion_handles_mixed_and_all_null_columns(self):
         from canon.builder import coerce_schema, save_tables, load_tables
