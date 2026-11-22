@@ -136,7 +136,7 @@ def pull(remote_path: str, local_path: str, chunk_mb=4):
     return str(destination)
 
 def sh(cmd: str):
-    ok, output = run(f"import subprocess\nr=subprocess.run({cmd!r},shell=True,capture_output=True,text=True)\n"
+    ok, output = run(f"import subprocess\nr=subprocess.run({cmd!r},shell=True,capture_output=True,text=True,errors='replace')\n"
                      "print(r.stdout[-20000:]);print(r.stderr[-5000:])\nr.check_returncode()")
     if not ok:
         raise RuntimeError('Remote shell command failed')
