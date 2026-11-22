@@ -220,7 +220,14 @@ def execute_code(code, frames_path, as_of, timeout=60):
             try:
                 process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
+                # Kill only the worker: killpg also took down the parent tree in the gVisor sandbox.
+                try:
+                    if os.getpgid(process.pid) == process.pid and os.getpgid(process.pid) != os.getpgid(0):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    else:
+                        process.kill()
+                except (ProcessLookupError, PermissionError):
+                    process.kill()
                 process.wait()
                 result = dict(error_category='timeout', exception_type='TimeoutExpired',
                               exception=f'solve exceeded {timeout}s', raw_answer=None)
