@@ -77,6 +77,15 @@ python -m canon.run stage C --only-affected --collect
 ```
 
 Affected C prepares only table rules; it preserves unit/date-range settings.
+
+Stage B constrains mapping targets to the table role's canonical fields plus `extra`.
+Sales/lines include both Order and Line fields; domain-specific `other:*` tables
+may reuse the union of canonical fields. To remap only tables with invalid existing
+targets, prepare offline with `python -m canon.run stage B --only-invalid`.
+This logs table/request counts and writes `artifacts/profiler/B_invalid`.
+After retrieving responses, merge with `python -m canon.run stage B --only-invalid --collect`.
+Delivery mappings also support optional `product_id`, `product_name`, `qty`, `unit`,
+and `vehicle_plate` fields.
 Collection merges existing profiles and clears only the completed pending stage.
 C must be prepared again after B changes mappings; stale C collection is rejected.
 For RAM-limited local request preparation, `stage C --only-affected

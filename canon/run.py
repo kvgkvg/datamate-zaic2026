@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from canon.builder import build_shop, load_tables
-from canon.profile import Profile, upgrade_sales
+from canon.profile import Profile, upgrade_sales, invalid_mapping_tables
 from canon.profiler import collect_stage, load_profile, prepare_stage, save_profile
 from canon.validate import validate, write_report
 from llm import batch
@@ -27,6 +27,7 @@ def main(argv=None):
     stage.add_argument('--artifacts', type=Path, default=ROOT / 'artifacts')
     stage.add_argument('--data-root', type=Path, default=DATA_ROOT)
     stage.add_argument('--only-affected', action='store_true', help='B/C: upgrade flat profiles and prepare only pending tables')
+    stage.add_argument('--only-invalid', action='store_true', help='B: prepare only tables with invalid canonical mapping fields')
     stage.add_argument('--inventory-only', action='store_true', help='C: cached value samples only; regenerate on cloud for full values')
     stage.add_argument('--launch', action='store_true', help='Explicit network action: push and launch detached')
     stage.add_argument('--collect', action='store_true', help='Ingest local responses.jsonl without network')
@@ -36,6 +37,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.only_affected and args.stage not in ('B', 'C'):
         parser.error('--only-affected requires B or C')
+    if args.only_invalid and (args.stage != 'B' or args.only_affected):
+        parser.error('--only-invalid requires B and cannot combine with --only-affected')
     if args.launch and args.collect or args.pull and not args.collect:
         parser.error('--launch and --collect are exclusive; --pull requires --collect')
     if args.stage in ('build', 'validate') and (args.collect or args.launch):
@@ -58,7 +61,7 @@ def main(argv=None):
         for shop, profile in profiles.items():
             save_profile(profile, profiles_dir / f'{shop}.json')
     print(f'Reclassified {changed} tables to sales')
-    directory = args.artifacts / 'profiler' / (args.stage + ('_affected' if args.only_affected else ''))
+    directory = args.artifacts / 'profiler' / (args.stage + ('_invalid' if args.only_invalid else '_affected' if args.only_affected else ''))
     requests_path, responses_path = directory / 'requests.jsonl', directory / 'responses.jsonl'
     if args.collect:
         if args.pull:
@@ -111,17 +114,20 @@ def main(argv=None):
         elif args.stage == 'B':
             frames = {}
             for shop, inventory in inventories.items():
+                invalid = invalid_mapping_tables(profiles[shop]) if args.only_invalid else set()
                 detected = {s['name']: s.get('reader', {}).get('header_row') for s in inventory['sources']}
                 needs_headers = any(s.header_row is not None and s.header_row != detected[s.name]
                                     for table in profiles[shop].tables
                                     if not args.only_affected or table.name in profiles[shop].affected_b
+                                    if not args.only_invalid or table.name in invalid
                                     for s in table.sources)
                 if needs_headers:
                     frames[shop] = read_shop(shop_folder(args.data_root, inventory))
         reports = None
         if args.stage == 'repair':
             reports = {shop: json.loads((profiles_dir / f'{shop}.report.json').read_text()) for shop in inventories}
-        prepare_stage(args.stage, inventories, profiles, directory, frames=frames, reports=reports, only_affected=args.only_affected)
+        prepare_stage(args.stage, inventories, profiles, directory, frames=frames, reports=reports,
+                      only_affected=args.only_affected, only_invalid=args.only_invalid)
         if args.launch:
             if not requests_path.read_text().strip():
                 print('No failing shops; no repair batch needed.')

@@ -187,6 +187,11 @@ class Delivery(Row):
     batch_no: str | None = None
     delivery_date: Date | None = None
     driver: str | None = None
+    product_id: str | None = None
+    product_name: str | None = None
+    qty: float | None = None
+    unit: str | None = None
+    vehicle_plate: str | None = None
 
 
 TABLES = dict(orders=Order, lines=Line, sales=Sales, products=Product, unit_conversions=UnitConversion,
@@ -207,4 +212,12 @@ BOOLEANS = {'is_walkin', 'is_marketplace', 'is_non_goods', 'is_rx', 'is_made_to_
 
 def fields_for(role):
     """Line exports may also carry repeated order headers."""
+    if role.startswith('other:'):
+        # Domain-specific tables may reuse concepts from any canonical model.
+        return {field: info for model in TABLES.values() for field, info in model.model_fields.items()}
     return Sales.model_fields if role in ("sales", "lines") else TABLES[role].model_fields
+
+
+def mapping_fields_for(role):
+    """Allowed mapping targets, including preservation as an extra column."""
+    return set(fields_for(role)) | {'extra'}

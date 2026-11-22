@@ -9,8 +9,8 @@ import hashlib
 import unicodedata
 
 from canon.builder import extra_names
-from canon.profile import DateRange, Mapping, Profile, Repair, Roles, Rules, Units, Values
-from canon.schema import TABLES, fields_for
+from canon.profile import DateRange, Mapping, Profile, Repair, Roles, Rules, Units, Values, invalid_mapping_tables
+from canon.schema import TABLES, fields_for, mapping_fields_for
 from llm.batch import prepare, write_jsonl
 from scripts.common import read_jsonl
 
@@ -43,6 +43,8 @@ def load_profile(path):
 
 def requests_for(shop, kind, key, context):
     schema = MODELS[kind].model_json_schema()
+    if kind == 'B':
+        schema['$defs']['Column']['properties']['field']['enum'] = sorted(mapping_fields_for(context['table']['role']))
     schema_text = json.dumps(schema, ensure_ascii=False)
     prefix = [dict(role='system', content=SYSTEM),
               dict(role='user', content=json.dumps(context, ensure_ascii=False, default=str))]
@@ -221,13 +223,21 @@ def _values_context(profile, table, inventory, frames):
     return selected
 
 
-def prepare_stage(stage, inventories, profiles, directory, *, frames=None, reports=None, only_affected=False):
+def prepare_stage(stage, inventories, profiles, directory, *, frames=None, reports=None, only_affected=False, only_invalid=False):
     """One upload batch per stage across all shops. C includes independent C/D/E calls."""
+    if only_invalid and (stage != 'B' or only_affected):
+        raise ValueError('only_invalid requires B and cannot combine with only_affected')
     records = []
+    invalid_count = 0
     for shop, inventory in inventories.items():
         selected = profiles.get(shop)
         if only_affected and not getattr(selected, 'affected_' + stage.lower()):
             continue
+        invalid = invalid_mapping_tables(selected) if only_invalid and selected else set()
+        if only_invalid:
+            invalid_count += len(invalid)
+            if not invalid:
+                continue
         shop_frames = frames(shop) if callable(frames) else (frames or {}).get(shop)
         profile = profiles.get(shop, Profile(shop=shop))
         readme = inventory['readme']
@@ -242,6 +252,8 @@ def prepare_stage(stage, inventories, profiles, directory, *, frames=None, repor
                 raise ValueError(f'{shop}: collect A before B')
             for table in profile.tables:
                 if only_affected and table.name not in profile.affected_b:
+                    continue
+                if only_invalid and table.name not in invalid:
                     continue
                 metadata_sources = []
                 for source in table.sources:
@@ -316,6 +328,8 @@ def prepare_stage(stage, inventories, profiles, directory, *, frames=None, repor
             raise ValueError('Stage inputs changed after responses were produced; archive the stage directory before preparing again')
     write_jsonl(requests_path, records)
     prepare(requests_path, folder / 'batch')
+    if only_invalid:
+        print(f'Only invalid: {invalid_count} tables; {len(records)} requests')
     return requests_path
 
 

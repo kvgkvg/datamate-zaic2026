@@ -3,14 +3,16 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
 
 from canon.builder import build, save_tables, load_tables
-from canon.profile import Profile, Conversion, Column, upgrade_sales
-from canon.profiler import prepare_stage, collect_stage
-from canon.schema import fields_for
+from canon.profile import Profile, Conversion, Column, upgrade_sales, invalid_mapping_tables
+from canon.profiler import prepare_stage, collect_stage, requests_for, save_profile, load_profile
+from canon.run import main
+from canon.schema import TABLES, Order, Line, Delivery, fields_for
 from canon.validate import validate
 from llm.batch import write_jsonl
 from scripts.common import read_jsonl
@@ -28,6 +30,74 @@ def fixture(role='sales'):
 
 
 class SalesTests(unittest.TestCase):
+    def test_stage_b_schema_limits_fields_per_role(self):
+        for role in [*TABLES, 'other:domain']:
+            with self.subTest(role=role):
+                request = next(requests_for('synthetic', 'B', ['table', 'source'], dict(table=dict(role=role))))
+                schema = request['extra']['structured_outputs']['json']
+                enum = schema['$defs']['Column']['properties']['field']['enum']
+                expected = (set(Order.model_fields) | set(Line.model_fields) if role in ('sales', 'lines')
+                            else set().union(*(m.model_fields for m in TABLES.values())) if role.startswith('other:')
+                            else set(TABLES[role].model_fields)) | {'extra'}
+                self.assertEqual(set(enum), expected)
+                self.assertIn(json.dumps(schema, ensure_ascii=False), request['messages'][-1]['content'])
+                if role in ('sales', 'lines'):
+                    self.assertIn('order_date', enum)
+                    self.assertNotIn('date', enum)
+        # Every call gets its own schema; a later role cannot contaminate earlier calls.
+        self.assertNotIn('enum', Column.model_json_schema()['properties']['field'])
+
+    def test_only_invalid_cli_prepare_and_collect_preserves_valid_tables(self):
+        p, frame = fixture()
+        valid = p.tables[0].model_copy(deep=True, update={'name': 'valid'})
+        p.tables.append(valid)
+        p.mappings['valid'] = p.mappings['flat'].model_copy(deep=True)
+        p.affected_b = ['valid']  # Selection is independent of pending migration work.
+        corrected = p.mappings['flat'].model_copy(deep=True)
+        p.mappings['flat'].columns['flat']['Date'].field = 'date'
+        self.assertEqual(invalid_mapping_tables(p), {'flat'})
+        inv = dict(shop='synthetic', split='train', readme='synthetic', values=[],
+                   profiles=[[1, 0, [], [], [], 'text', 1]], sources=[dict(
+                       name='flat', columns=list(frame), n_rows=len(frame), column_profiles=[0]*len(frame))])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root/'inventory').mkdir()
+            (root/'inventory/synthetic.json').write_text(json.dumps(inv))
+            save_profile(p, root/'profiles/synthetic.json')
+            args = ['stage', 'B', '--only-invalid', '--artifacts', str(root)]
+            with patch('canon.run.read_shop', side_effect=AssertionError('must use cached inventory')), \
+                 patch('canon.run.batch.run_cloud_batch', side_effect=AssertionError('must stay offline')):
+                main(args)
+                folder = root/'profiler/B_invalid'
+                requests = read_jsonl(folder/'requests.jsonl')
+                self.assertEqual(len(requests), 2)
+                self.assertEqual({json.loads(k)[2][0] for k in requests}, {'flat'})
+                write_jsonl(folder/'responses.jsonl', [dict(id=k, choices=[corrected.model_dump_json()]*r['n'])
+                                                      for k, r in requests.items()])
+                before = load_profile(root/'profiles/synthetic.json')
+                main(args + ['--collect'])
+            after = load_profile(root/'profiles/synthetic.json')
+            self.assertEqual(invalid_mapping_tables(after), set())
+            self.assertEqual(after.mappings['valid'], before.mappings['valid'])
+            self.assertEqual(after.rules, before.rules)
+            self.assertEqual(after.mappings['flat'], corrected)
+            self.assertEqual(after.affected_b, before.affected_b)
+            self.assertEqual(invalid_mapping_tables(Profile(shop='empty')), set())
+
+    def test_delivery_fields_survive_build(self):
+        p, frame = fixture()
+        fields = ['order_id', 'product_id', 'product_name', 'qty', 'unit', 'vehicle_plate']
+        p.tables.append(type(p.tables[0])(name='dispatch', role='deliveries', sources=[dict(name='dispatch')]))
+        p.mappings['dispatch'] = type(p.mappings['flat'])(columns={'dispatch': {
+            f:dict(field=f, description=f) for f in fields}})
+        tables, diagnostics = build(p, dict(flat=frame, dispatch=pd.DataFrame(
+            [['A', 'P1', 'product', '2.5', 'unit', 'vehicle']], columns=fields)))
+        row = tables['deliveries'].iloc[0]
+        self.assertEqual(row['qty'], 2.5)
+        self.assertEqual(row['vehicle_plate'], 'vehicle')
+        self.assertTrue(set(fields) <= set(Delivery.model_fields))
+        self.assertFalse(any(d.get('demoted_mappings') for d in diagnostics['parse']))
+
     def test_flat_union_fill_mode_and_roundtrip(self):
         p, frame = fixture()
         tables, d = build(p, {'flat':frame})

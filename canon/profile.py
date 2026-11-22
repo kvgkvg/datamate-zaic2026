@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Literal
 from datetime import date
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from canon.schema import TABLES
+from canon.schema import TABLES, mapping_fields_for
 
 
 class Contract(BaseModel):
@@ -119,6 +119,15 @@ class Repair(Contract):
     rules: dict[str, Rules]
     units: Units
     date_range: DateRange
+
+
+def invalid_mapping_tables(profile):
+    """Select existing mappings containing targets outside their role vocabulary."""
+    return {table.name for table in profile.tables
+            if table.name in profile.mappings
+            and any(column.field not in mapping_fields_for(table.role)
+                    for columns in profile.mappings[table.name].columns.values()
+                    for column in columns.values())}
 
 
 def upgrade_sales(profile):
