@@ -66,10 +66,21 @@ print('git', r.returncode, r.stderr[-300:])""")
 
 
 def data():
-    root = Path(__file__).resolve().parents[2]
-    for name in ("public_test", "train"):
-        cloud.push(str(root / name), f"{W}/zaic")
-    cloud.push(str(root / "tools"), f"{W}/zaic")
+    """Download competition data from the private draft release `data-v1` (fast path, ~10 s)."""
+    import json, subprocess
+    gh = os.environ["GH_TOKEN"]
+    rel = json.loads(subprocess.run(
+        ["curl", "-s", "-H", f"Authorization: Bearer {gh}",
+         "https://api.github.com/repos/kvgkvg/datamate-zaic2026/releases"],
+        capture_output=True, text=True, check=True).stdout)
+    assets = {a["name"]: a["id"] for r in rel if r["tag_name"] == "data-v1" for a in r["assets"]}
+    cloud.run(f"""import subprocess,os
+os.makedirs('{W}/dl',exist_ok=True)
+for n,a in {assets!r}.items():
+    subprocess.run(['curl','-sL','-o',f'{W}/dl/'+n,'-H','Authorization: Bearer {gh}','-H','Accept: application/octet-stream',
+                    f'https://api.github.com/repos/kvgkvg/datamate-zaic2026/releases/assets/'+str(a)],check=True)
+    subprocess.run(['tar','-xzf',f'{W}/dl/'+n,'-C','{W}/zaic'],check=True)
+print(sorted(os.listdir('{W}/zaic')))""")
 
 
 def artifacts():
