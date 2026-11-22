@@ -31,14 +31,16 @@ class Retriever:
         df = Counter(k for doc in self.docs for k in doc)
         self.idf = {k: math.log((len(self.docs)+1)/(n+1))+1 for k,n in df.items()}
 
-    def retrieve(self, question, k=6, exclude_id=None):
+    def retrieve(self, question, k=6, exclude_id=None, exclude_business=None):
         query = tokens(question)
         def score(doc):
             dot = sum(query[t]*n*self.idf[t]**2 for t,n in doc.items())
             norm = math.sqrt(sum((n*self.idf[t])**2 for t,n in doc.items()))
             return dot/norm if norm else 0
         ranked = sorted(enumerate(self.docs), key=lambda x:(-score(x[1]),x[0]))
-        return [self.bank[i] for i,_ in ranked if self.bank[i].get('id') != exclude_id][:k]
+        # exclude_business: leave-shop-out retrieval so train runs mimic unseen shops (no same-shop templates)
+        return [self.bank[i] for i,_ in ranked if self.bank[i].get('id') != exclude_id
+                and (exclude_business is None or self.bank[i].get('business_id') != exclude_business)][:k]
 
 
 VALUE_FIELDS = ('category', 'payment_method', 'channel', 'customer_group', 'base_unit',
@@ -237,7 +239,8 @@ def build_messages(question, shop, rulebook, retriever=None, summary=None):
               'date YYYY-MM-DD hoặc YYYY-MM; list có thứ tự; table={columns,rows}.\n' + catalog +
               '\nQUY TẮC CỦA SPLIT:\n' + rule_sections(rulebook,summary,question['question']))
     as_of = question['as_of_date']
-    examples = retriever.retrieve(question['question'], k=6, exclude_id=question['id']) if retriever else []
+    examples = retriever.retrieve(question['question'], k=6, exclude_id=question['id'],
+                                  exclude_business=question['business_id'] if getattr(retriever, 'leave_shop_out', False) else None) if retriever else []
     examples = [dict(question=e['question'], as_of=e['as_of'], spec=e['spec']) for e in examples]
     user = dict(as_of=as_of, weekday=date.fromisoformat(as_of).strftime('%A'),
                 question=question['question'], normalized_question=normalize(question['question']),

@@ -157,7 +157,13 @@ async def generate(folder, questions, rulebook, canon_dir, profile_dir, bank, n,
                    concurrency=32, max_tokens=3072, base_url='http://localhost:8000/v1', complete=None):
     requests = []
     summaries = []
-    retriever = Retriever(read(bank))
+    bank_rows = read(bank)
+    train_q = Path(DATA_ROOT)/'train'/'questions.jsonl'
+    if train_q.exists():
+        owner = {q['id']: q['business_id'] for q in read(train_q)}
+        for row in bank_rows: row.setdefault('business_id', owner.get(row.get('id')))
+    retriever = Retriever(bank_rows)
+    retriever.leave_shop_out = LEAVE_SHOP_OUT
     grouped = defaultdict(list)
     for q in questions.values(): grouped[q['business_id']].append(q)
     started = time.monotonic()
@@ -202,14 +208,16 @@ async def generate(folder, questions, rulebook, canon_dir, profile_dir, bank, n,
 
 
 THINKING = True
+LEAVE_SHOP_OUT = False
 
 
 def run(split='train', stage='all', n=6, run_dir=None, data_root=DATA_ROOT, canon_dir=None,
         profile_dir=None, bank=None, calibration=None, model='qwen3-14b', workers=4,
         concurrency=32, max_tokens=3072, base_url='http://localhost:8000/v1', complete=None,
-        thinking='on', limit=None):
-    global THINKING
+        thinking='on', limit=None, leave_shop_out=False):
+    global THINKING, LEAVE_SHOP_OUT
     THINKING = thinking == 'on'
+    LEAVE_SHOP_OUT = bool(leave_shop_out)
     if n<1 or workers<1 or concurrency<1: raise ValueError('n, workers, concurrency must be positive')
     data_root = Path(data_root)
     folder = Path(run_dir or ROOT/f'artifacts/runs/pipeline_{split}'); folder.mkdir(parents=True,exist_ok=True)
@@ -272,6 +280,7 @@ def main():
     parser.add_argument('--max-tokens',type=int,default=3072)
     parser.add_argument('--thinking',choices=['on','off'],default='on')
     parser.add_argument('--limit',type=int,default=None)
+    parser.add_argument('--leave-shop-out',action='store_true',help='retrieve exemplars only from other shops (honest train estimates)')
     args = vars(parser.parse_args())
     if args['data_root'] is None: args['data_root'] = DATA_ROOT
     run(**args)
