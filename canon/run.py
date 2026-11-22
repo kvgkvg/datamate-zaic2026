@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from canon.builder import build_shop, load_tables
-from canon.profile import Profile
+from canon.profile import Profile, upgrade_sales
 from canon.profiler import collect_stage, load_profile, prepare_stage, save_profile
 from canon.validate import validate, write_report
 from llm import batch
@@ -26,12 +26,16 @@ def main(argv=None):
     stage.add_argument('--shops', default='all', help='all or comma-separated inventory shop IDs')
     stage.add_argument('--artifacts', type=Path, default=ROOT / 'artifacts')
     stage.add_argument('--data-root', type=Path, default=DATA_ROOT)
+    stage.add_argument('--only-affected', action='store_true', help='B/C: upgrade flat profiles and prepare only pending tables')
+    stage.add_argument('--inventory-only', action='store_true', help='C: cached value samples only; regenerate on cloud for full values')
     stage.add_argument('--launch', action='store_true', help='Explicit network action: push and launch detached')
     stage.add_argument('--collect', action='store_true', help='Ingest local responses.jsonl without network')
     stage.add_argument('--pull', action='store_true', help='Explicit network action: pull the launched job before collection')
     stage.add_argument('--remote-dir', default='/marimo/work/shop_profiler')
     stage.add_argument('--concurrency', type=int, default=64)
     args = parser.parse_args(argv)
+    if args.only_affected and args.stage not in ('B', 'C'):
+        parser.error('--only-affected requires B or C')
     if args.launch and args.collect or args.pull and not args.collect:
         parser.error('--launch and --collect are exclusive; --pull requires --collect')
     if args.stage in ('build', 'validate') and (args.collect or args.launch):
@@ -49,7 +53,12 @@ def main(argv=None):
     profiles_dir = args.artifacts / 'profiles'
     profiles = {shop: load_profile(profiles_dir / f'{shop}.json') if (profiles_dir / f'{shop}.json').exists() else Profile(shop=shop)
                 for shop in inventories}
-    directory = args.artifacts / 'profiler' / args.stage
+    changed = sum(len(upgrade_sales(p)) for p in profiles.values())
+    if not args.collect:
+        for shop, profile in profiles.items():
+            save_profile(profile, profiles_dir / f'{shop}.json')
+    print(f'Reclassified {changed} tables to sales')
+    directory = args.artifacts / 'profiler' / (args.stage + ('_affected' if args.only_affected else ''))
     requests_path, responses_path = directory / 'requests.jsonl', directory / 'responses.jsonl'
     if args.collect:
         if args.pull:
@@ -73,12 +82,22 @@ def main(argv=None):
         failed = False
         for shop, profile in profiles.items():
             destination = args.artifacts / 'canon' / shop
-            if args.stage == 'build':
-                tables, diagnostics = build_shop(profile, shop_folder(args.data_root, inventories[shop]), destination)
-                save_profile(profile, profiles_dir / f'{shop}.json')
-            else:
-                tables, diagnostics = load_tables(destination)
-            report = validate(profile, tables, diagnostics)
+            try:
+                if args.stage == 'build':
+                    tables, diagnostics = build_shop(profile, shop_folder(args.data_root, inventories[shop]), destination)
+                    save_profile(profile, profiles_dir / f'{shop}.json')
+                else:
+                    tables, diagnostics = load_tables(destination)
+                report = validate(profile, tables, diagnostics)
+            except (ValueError, FileNotFoundError) as exc:
+                report = dict(shop=shop, passed=False, repair_rounds=profile.repair_rounds,
+                              duplicate_lines_removed=0, checks=[dict(name='fatal_sales_data', table=None,
+                              matched=0, total=1, ratio=0, threshold=1, strict=False, passed=False,
+                              examples=[dict(error=str(exc))])])
+                write_report(report, profiles_dir / f'{shop}.report.md')
+                print(f'{shop}: build/validate failed: {exc}')
+                failed = True
+                continue
             write_report(report, profiles_dir / f'{shop}.report.md')
             print(f'{shop}: passed={report["passed"]}, tables={len(tables)}, duplicates={report["duplicate_lines_removed"]}')
             failed |= not report['passed']
@@ -86,7 +105,7 @@ def main(argv=None):
             raise SystemExit('Validation failures recorded; prepare stage repair.')
     else:
         frames = None
-        if args.stage == 'C':
+        if args.stage == 'C' and not args.inventory_only:
             # prepare_stage consumes and releases one shop at a time.
             frames = lambda shop: read_shop(shop_folder(args.data_root, inventories[shop]))
         elif args.stage == 'B':
@@ -94,13 +113,15 @@ def main(argv=None):
             for shop, inventory in inventories.items():
                 detected = {s['name']: s.get('reader', {}).get('header_row') for s in inventory['sources']}
                 needs_headers = any(s.header_row is not None and s.header_row != detected[s.name]
-                                    for table in profiles[shop].tables for s in table.sources)
+                                    for table in profiles[shop].tables
+                                    if not args.only_affected or table.name in profiles[shop].affected_b
+                                    for s in table.sources)
                 if needs_headers:
                     frames[shop] = read_shop(shop_folder(args.data_root, inventory))
         reports = None
         if args.stage == 'repair':
             reports = {shop: json.loads((profiles_dir / f'{shop}.report.json').read_text()) for shop in inventories}
-        prepare_stage(args.stage, inventories, profiles, directory, frames=frames, reports=reports)
+        prepare_stage(args.stage, inventories, profiles, directory, frames=frames, reports=reports, only_affected=args.only_affected)
         if args.launch:
             if not requests_path.read_text().strip():
                 print('No failing shops; no repair batch needed.')

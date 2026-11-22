@@ -68,6 +68,10 @@ class Line(Row):
     extra: dict[str, Any] = Field(default_factory=dict)
 
 
+class Sales(Order, Line):
+    """Mỗi dòng một mặt hàng của đơn, thông tin đơn lặp lại trên các dòng."""
+
+
 class Product(Row):
     """Danh mục hàng / Product master, base-unit costs."""
     product_id: str | None = None
@@ -185,7 +189,7 @@ class Delivery(Row):
     driver: str | None = None
 
 
-TABLES = dict(orders=Order, lines=Line, products=Product, unit_conversions=UnitConversion,
+TABLES = dict(orders=Order, lines=Line, sales=Sales, products=Product, unit_conversions=UnitConversion,
               customers=Customer, payments=Payment, purchases=Purchase, stock=Stock,
               stock_ledger=StockLedger, lots=Lot, line_lots=LineLot,
               price_history=PriceHistory, expenses=Expense, deliveries=Delivery)
@@ -199,3 +203,8 @@ NUMBERS = {'line_no', 'goods_total', 'order_discount', 'shipping_fee', 'payable_
 DATES = {'order_date', 'order_ts', 'due_date', 'birthday', 'registered_date', 'pay_date',
          'date', 'as_of', 'ts', 'expiry', 'received_date', 'effective_date', 'delivery_date'}
 BOOLEANS = {'is_walkin', 'is_marketplace', 'is_non_goods', 'is_rx', 'is_made_to_order', 'active'}
+
+
+def fields_for(role):
+    """Line exports may also carry repeated order headers."""
+    return Sales.model_fields if role in ("sales", "lines") else TABLES[role].model_fields

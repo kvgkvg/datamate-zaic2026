@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from canon.builder import parse_date, present, sample
+from canon.builder import parse_date, present, sample, json_default
 from canon.schema import DATES
 
 
@@ -21,6 +21,8 @@ def validate(profile, tables, diagnostics):
     for role in ('orders', 'lines'):
         add('required_table', int(role in tables), 1, table=role)
     for metric in diagnostics['parse']:
+        if 'column' not in metric:
+            continue
         add('parse:' + metric['source'] + '/' + metric['column'], metric['parsed'], metric['total'],
             table=metric['table'], threshold=.98, strict=True, examples=metric['examples'])
     orders, lines = tables.get('orders'), tables.get('lines')
@@ -76,7 +78,7 @@ def validate(profile, tables, diagnostics):
             add('date_range:' + column, ok.sum(), dates.notna().sum(), table=role,
                 examples=sample(frame.loc[dates.notna() & ~ok]))
     return dict(shop=profile.shop, passed=all(c['passed'] is not False for c in checks),
-                repair_rounds=profile.repair_rounds, duplicate_lines_removed=diagnostics['duplicate_lines_removed'], checks=checks)
+                warnings=diagnostics.get('warnings', []), repair_rounds=profile.repair_rounds, duplicate_lines_removed=diagnostics['duplicate_lines_removed'], checks=checks)
 
 
 def write_report(report, path):
@@ -95,6 +97,6 @@ def write_report(report, path):
         lines.append(f'| {name} | {check["table"] or ""} | {check["matched"]} / {check["total"]} | {ratio} | '
                      f'{">" if check["strict"] else ">="} {check["threshold"]} | {result} |')
         if check['passed'] is False and check['examples']:
-            lines += ['', '```json', json.dumps(check['examples'], ensure_ascii=False, default=str, indent=2), '```', '']
+            lines += ['', '```json', json.dumps(check['examples'], ensure_ascii=False, default=json_default, indent=2), '```', '']
     path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
-    path.with_suffix('.json').write_text(json.dumps(report, ensure_ascii=False, default=str, indent=2) + '\n', encoding='utf-8')
+    path.with_suffix('.json').write_text(json.dumps(report, ensure_ascii=False, default=json_default, indent=2) + '\n', encoding='utf-8')

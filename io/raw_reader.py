@@ -199,7 +199,7 @@ def _sqlite(path):
         connection.close()
 
 
-def read_shop(shop_folder: str | Path) -> dict[str, pd.DataFrame]:
+def read_shop(shop_folder: str | Path, *, errors=None) -> dict[str, pd.DataFrame]:
     """Load every CSV, XLSX sheet, and SQLite table recursively; fail loudly.
 
     Keys are relative filenames, with ::sheet/table for containers. Only shop
@@ -221,5 +221,8 @@ def read_shop(shop_folder: str | Path) -> dict[str, pd.DataFrame]:
                 for member, frame in loader(path):
                     sources[f'{name}::{member}'] = frame
         except Exception as exc:
+            if errors is not None:
+                errors.append(dict(kind='skipped_source', source=name, message=f'{type(exc).__name__}: {exc}'))
+                continue
             raise RuntimeError(f'{folder.name}/{name}: {exc}') from exc
     return sources

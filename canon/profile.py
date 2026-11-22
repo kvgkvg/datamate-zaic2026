@@ -99,6 +99,9 @@ class Profile(Contract):
     date_range: DateRange = Field(default_factory=DateRange)
     confidence: dict[str, float] = Field(default_factory=dict)
     repair_rounds: int = 0
+    upgraded_sales: list[str] = Field(default_factory=list)
+    affected_b: list[str] = Field(default_factory=list)
+    affected_c: list[str] = Field(default_factory=list)
     extra_columns: dict[str, dict[str, str]] = Field(default_factory=dict)
 
 
@@ -116,3 +119,35 @@ class Repair(Contract):
     rules: dict[str, Rules]
     units: Units
     date_range: DateRange
+
+
+def upgrade_sales(profile):
+    """Idempotent migration; pending stages survive preparation and B collection."""
+    has_orders = any(t.role == 'orders' for t in profile.tables)
+    from canon.schema import Order
+    order_fields = set(Order.model_fields) - {'order_id'}
+    changed = []
+    for table in profile.tables:
+        if table.role == 'lines' and not has_orders:
+            table.role = 'sales'
+            profile.upgraded_sales.append(table.name)
+            changed.append(table.name)
+        if table.role not in ('lines', 'sales', 'orders'):
+            continue
+        mapping = profile.mappings.get(table.name)
+        fields = {c.field for cols in mapping.columns.values() for c in cols.values()} if mapping else set()
+        rules = profile.rules.get(table.name)
+        statuses = {'completed', 'cancelled', 'returned', 'delivering'}
+        status_map = rules and any(k.startswith('x_') and v and set(v.values()) <= statuses
+                                  for k, v in rules.value_maps.items())
+        status_extra = mapping and 'status' not in fields and (status_map or any(
+            c.semantic == 'status' for cols in mapping.columns.values() for c in cols.values()))
+        # Track completion independently: an intentionally absent field must not requeue forever.
+        marker = 'sales_union/' + table.name
+        missing_fields = 'order_id' not in fields or (table.role in ('lines', 'sales') and not fields & order_fields)
+        if marker not in profile.confidence and (table.name in changed or missing_fields or status_extra):
+            if table.name not in profile.affected_b:
+                profile.affected_b.append(table.name)
+            if table.name not in profile.affected_c:
+                profile.affected_c.append(table.name)
+    return changed

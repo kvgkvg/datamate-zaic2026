@@ -49,6 +49,41 @@ One collected repair is allowed per shop. Collection automatically rebuilds and
 validates, persists the repair counter, and exits nonzero if failures remain.
 It never silently drops data or retries another repair round.
 
+## Flat sales exports and affected reruns
+
+Role `sales` represents one item per row with order fields repeated on each row
+(mỗi dòng một mặt hàng của đơn, thông tin đơn lặp lại trên các dòng).
+Both `sales` and `lines` accept the union of Order and Line fields. The builder
+fills down order IDs within each source, derives order headers, and chooses the
+most frequent non-null header value on conflicts (ties keep the first value).
+Explicit order headers take precedence; line headers fill their missing fields.
+Conflict counts and skipped tables/sources/rules appear in diagnostics. Invalid,
+cyclic, or incomplete conversions remain unknown with warnings. Conflicting
+conversion definitions prefer the conversion table, then frequency (ties first).
+A shop with no usable sales data is fatal; other shops continue building.
+
+Existing profiles upgrade deterministically: `lines` becomes `sales` when no
+`orders` table exists. Pending B/C tables persist in the profile, including
+sales/line mappings without order fields, missing order IDs, and status-like
+extra value maps without a canonical status mapping. No Stage A call is needed.
+
+```bash
+python -m canon.run stage B --only-affected
+# Run the prepared B_affected batch on the cloud and retrieve responses.jsonl.
+python -m canon.run stage B --only-affected --collect
+python -m canon.run stage C --only-affected
+# Run C_affected on the cloud and retrieve responses.jsonl.
+python -m canon.run stage C --only-affected --collect
+```
+
+Affected C prepares only table rules; it preserves unit/date-range settings.
+Collection merges existing profiles and clears only the completed pending stage.
+C must be prepared again after B changes mappings; stale C collection is rejected.
+For RAM-limited local request preparation, `stage C --only-affected
+--inventory-only` uses cached inventory values, marking incomplete samples.
+Regenerate C on the cloud after collecting B to include current mappings and
+full distinct values. Original A/B/C batches remain in their own directories.
+
 ## Offline verification
 
 ```bash

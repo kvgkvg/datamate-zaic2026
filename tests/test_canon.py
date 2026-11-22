@@ -572,8 +572,8 @@ class CanonTests(unittest.TestCase):
         chain = self.fixtures['fixture_chain'].model_copy(deep=True)
         raw = read_shop(self.folders[chain.shop])
         raw['units.csv'].loc[2, 'Parent'] = 'bao'
-        with self.assertRaisesRegex(ValueError, 'Cyclic'):
-            build(chain, raw)
+        _, diagnostics = build(chain, raw)
+        self.assertTrue(any('Cyclic' in w['message'] for w in diagnostics['warnings']))
 
 
 if __name__ == '__main__':

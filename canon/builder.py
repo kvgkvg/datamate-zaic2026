@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+from collections import Counter
 import hashlib
 import json
 import math
@@ -11,8 +12,8 @@ import unicodedata
 
 import pandas as pd
 
-from canon.profile import Profile
-from canon.schema import BOOLEANS, DATES, NUMBERS, TABLES
+from canon.profile import Profile, Column
+from canon.schema import BOOLEANS, DATES, NUMBERS, TABLES, fields_for
 from scripts.inventory import read_shop, reader
 
 
@@ -139,7 +140,7 @@ def _mapped(profile, table, frames, metrics):
     for source in table.sources:
         frame = _source_frame(frames[source.name], source)
         columns = dict(mapping.columns[source.name])
-        allowed = TABLES[table.role].model_fields if table.role in TABLES else set().union(*(m.model_fields for m in TABLES.values()))
+        allowed = fields_for(table.role) if table.role in TABLES else set().union(*(m.model_fields for m in TABLES.values()))
         demoted = []
         # Repair instead of failing: LLM mappings are noisy; anything not a valid, unique canonical
         # target survives as an extra column (rulebook-agnostic, no shop-specific logic).
@@ -156,7 +157,7 @@ def _mapped(profile, table, frames, metrics):
                 seen.add(field)
         for column in frame.columns:
             if column not in columns:
-                columns[column] = type(next(iter(mapping.columns[source.name].values())))(field='extra', description='unmapped')
+                columns[column] = Column(field='extra', description='unmapped')
                 demoted.append((column, 'unmapped'))
                 all_columns.add(column)
         if demoted:
@@ -216,12 +217,15 @@ def _mapped(profile, table, frames, metrics):
                                 total=int(nonempty.sum()), parsed=int((nonempty & success).sum()),
                                 examples=frame.loc[nonempty & ~success, column].head(5).tolist()))
             out[target] = parsed
-        if rule and rule.fill_down:
+        fill_down = list(rule.fill_down) if rule else []
+        if table.role in ('sales', 'lines') and 'order_id' in out and 'order_id' not in fill_down:
+            fill_down.append('order_id')
+        if fill_down:
             # A new nonblank order id is an absolute boundary, including reused ids later.
             if 'order_id' not in out:
                 raise ValueError('fill_down requires order_id')
             boundaries = out['order_id'].map(present).cumsum()
-            for column in rule.fill_down:
+            for column in fill_down:
                 if column in out:
                     out[column] = out.groupby(boundaries, sort=False)[column].ffill()
                     if column in raw_out:
@@ -261,22 +265,42 @@ def _enrich(tables, role, master_role, foreign_id, foreign_name, master_id, mast
         frame[destination] = [old if present(old) else match.get(source) for old, match in zip(frame[destination], matches)]
 
 
-def _conversion_factors(profile, tables):
-    records = [c.model_dump() for c in profile.units.conversions]
+def json_default(value):
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    if hasattr(value, 'item'):
+        return value.item()
+    raise TypeError(f'Cannot serialize {type(value).__name__}')
+
+
+def _conversion_factors(profile, tables, warnings=None):
+    warnings = warnings if warnings is not None else []
+    records = [(0, c.model_dump()) for c in profile.units.conversions]
     table_name = profile.units.table
     if table_name:
         logical = next((t for t in profile.tables if t.name == table_name), None)
         key = logical.role if logical and logical.role in TABLES else 'other:' + table_name
         if key not in tables:
-            raise ValueError(f'Missing unit conversion table {table_name}')
-        records += tables[key].to_dict('records')
-    definitions = {}
-    for r in records:
+            warnings.append(dict(kind='unit_conversion', message=f'Missing unit conversion table {table_name}'))
+        else:
+            records += [(1, r) for r in tables[key].to_dict('records')]
+    candidates = {}
+    for priority, r in records:
         key = (_key(r.get('product')), _key(r.get('unit')))
-        definition = (number(r.get('factor_to_base')), _key(r.get('parent_unit')) if profile.units.chained else None)
-        if key in definitions and definitions[key] != definition:
-            raise ValueError(f'Conflicting unit conversions: {key}')
-        definitions[key] = definition
+        factor = number(r.get('factor_to_base'))
+        if None in key or factor is None or factor <= 0:
+            warnings.append(dict(kind='unit_conversion', message=f'Invalid unit conversion: {key}'))
+            continue
+        definition = (factor, _key(r.get('parent_unit')) if profile.units.chained else None)
+        candidates.setdefault(key, []).append((priority, definition))
+    definitions = {}
+    for key, choices in candidates.items():
+        priority = max(p for p, _ in choices)
+        preferred = [d for p, d in choices if p == priority]
+        definitions[key] = Counter(preferred).most_common(1)[0][0]
+        if len({d for _, d in choices}) > 1:
+            warnings.append(dict(kind='unit_conversion', message=f'Conflicting unit conversions: {key}',
+                                 chosen=definitions[key], policy='table priority, then most frequent; ties first'))
     factors = {}
     def resolve(key, trail):
         if key in factors:
@@ -284,8 +308,6 @@ def _conversion_factors(profile, tables):
         if key in trail:
             raise ValueError(f'Cyclic unit conversions: {key}')
         factor, parent = definitions[key]
-        if factor is None or factor <= 0:
-            raise ValueError(f'Invalid unit conversion: {key}')
         if parent:
             parent_key = (key[0], parent)
             if parent_key not in definitions:
@@ -294,8 +316,34 @@ def _conversion_factors(profile, tables):
         factors[key] = factor
         return factor
     for key in definitions:
-        resolve(key, set())
+        try:
+            resolve(key, set())
+        except ValueError as exc:
+            warnings.append(dict(kind='unit_conversion', message=str(exc)))
     return factors
+
+
+def _order_headers(frame):
+    """Stable mode on conflicts, first non-null otherwise; preserve extension values."""
+    conflicts = 0
+    grouped = frame.groupby('order_id', as_index=False, sort=False, dropna=False)
+    result = grouped.first()
+    for column in frame:
+        if column == 'order_id':
+            continue
+        if column in TABLES['orders'].model_fields:
+            def choose(values):
+                nonlocal conflicts
+                counts = values.dropna().value_counts(sort=False)
+                if len(counts) > 1:
+                    conflicts += 1
+                return counts.idxmax() if len(counts) else None
+            result[column] = grouped[column].agg(choose)[column]
+        elif column.startswith('x_'):
+            values = grouped[column].agg(lambda xs: list(dict.fromkeys(v for v in xs if present(v))))
+            if any(len(v) > 1 for v in values[column]):
+                result[column] = values[column]
+    return result, conflicts
 
 
 def build(profile: Profile | dict, frames: dict[str, pd.DataFrame]):
@@ -303,40 +351,59 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame]):
     if not isinstance(profile, Profile):
         profile = Profile.model_validate(profile)
     profile.extra_columns = {}
-    metrics, tables, logical_frames = [], {}, {}
+    metrics, tables, logical_frames, warnings = [], {}, {}, []
     for table in profile.tables:
-        frame = _mapped(profile, table, frames, metrics)
-        logical_frames[table.name] = frame
-        role = table.role if table.role in TABLES else 'other:' + table.name
-        tables[role] = pd.concat([tables[role], frame], ignore_index=True) if role in tables else frame
+        try:
+            frame = _mapped(profile, table, frames, metrics)
+            if table.role in ('sales', 'lines', 'orders'):
+                if 'order_id' not in frame:
+                    raise ValueError(f'{table.role} requires order_id; rerun affected Stage B')
+                missing = ~frame['order_id'].map(present)
+                if missing.any():
+                    warnings.append(dict(table=table.name, kind='missing_order_id', rows=int(missing.sum())))
+                    frame = frame.loc[~missing].copy()
+            rules = profile.rules.get(table.name)
+            if table.role in ('sales', 'lines', 'orders') and rules:
+                if rules.default_status:
+                    if 'status' not in frame:
+                        frame['status'] = None
+                    frame['status'] = frame['status'].fillna(rules.default_status)
+                if rules.walkin_field and rules.walkin_field in frame:
+                    tokens = {_key(t) for t in rules.walkin_tokens}
+                    frame['is_walkin'] = frame[rules.walkin_field].map(lambda v: _key(v) in tokens)
+            logical_frames[table.name] = frame
+            role = 'lines' if table.role == 'sales' else table.role if table.role in TABLES else 'other:' + table.name
+            tables[role] = pd.concat([tables[role], frame], ignore_index=True) if role in tables else frame
+        except Exception as exc:
+            warnings.append(dict(table=table.name, kind='skipped_table', message=f'{type(exc).__name__}: {exc}'))
+    if not any(role in tables and len(tables[role]) for role in ('orders', 'lines')):
+        raise ValueError('No sales data at all: ' + json.dumps(warnings, default=json_default))
     duplicates = 0
     if 'lines' in tables:
         lines = tables['lines']
-        # Exact duplicates only: distinct extra columns or line numbers survive.
         mask = lines[['order_id', '_raw_signature']].duplicated()
         duplicates = int(mask.sum())
         tables['lines'] = lines.loc[~mask].reset_index(drop=True)
     conflicts = 0
     if 'orders' in tables:
-        orders = tables['orders']
-        if 'order_id' not in orders:
-            raise ValueError('orders requires order_id')
-        for _, group in orders.groupby('order_id', dropna=False):
-            conflicts += sum(group[c].dropna().nunique() > 1 for c in group if c in TABLES['orders'].model_fields)
-        grouped = orders.groupby('order_id', as_index=False, sort=False, dropna=False)
-        tables['orders'] = grouped.first()
-        # A flattened source can carry several distinct line extras on one order.
-        # Keep every value instead of silently retaining only the first line's cell.
-        for column in (c for c in orders if c.startswith('x_')):
-            values = grouped[column].agg(lambda s: list(dict.fromkeys(v for v in s if present(v))))
-            if any(len(v) > 1 for v in values[column]):
-                tables['orders'][column] = values[column]
+        tables['orders'], count = _order_headers(tables['orders'])
+        conflicts += count
+    if 'lines' in tables:
+        lines = tables['lines']
+        fields = [c for c in lines if c in TABLES['orders'].model_fields or c.startswith('_')]
+        derived, count = _order_headers(lines[fields])
+        conflicts += count
+        if 'orders' in tables:
+            explicit = tables['orders'].set_index('order_id')
+            tables['orders'] = explicit.combine_first(derived.set_index('order_id').reindex(explicit.index)).reset_index()
+        else:
+            tables['orders'] = derived
     for role, id_field, name_field in [('lines', 'product_id', 'product_name')]:
         _enrich(tables, role, 'products', id_field, name_field, 'product_id', 'name',
                 dict(product_id='product_id', product_name='name', base_unit='base_unit'))
     _enrich(tables, 'orders', 'customers', 'customer_id', 'customer_name', 'customer_id', 'name',
             dict(customer_id='customer_id', customer_name='name', customer_phone='phone', customer_group='group'))
-    factors = _conversion_factors(profile, tables)
+    factors = _conversion_factors(profile, tables, warnings)
     if 'lines' in tables:
         lines = tables['lines']
         def base_quantity(row):
@@ -365,50 +432,58 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame]):
             lines['_join_orders'] = lines['order_id'].isin(orders['order_id'])
     # Rules execute on the logical table's canonical rows and affect matching orders.
     for table in profile.tables:
-        rules = profile.rules.get(table.name)
-        if rules is None:
-            continue
-        role = table.role if table.role in TABLES else 'other:' + table.name
-        frame = tables[role]
-        source_mask = frame['_source'].isin([s.name for s in table.sources])
-        if table.role == 'orders':
-            if 'status' not in frame:
-                frame['status'] = None
-            if rules.default_status:
-                frame.loc[source_mask, 'status'] = frame.loc[source_mask, 'status'].fillna(rules.default_status)
-            if rules.walkin_field and rules.walkin_field in frame:
-                tokens = {_key(t) for t in rules.walkin_tokens}
-                frame.loc[source_mask, 'is_walkin'] = frame.loc[source_mask, rules.walkin_field].map(lambda v: _key(v) in tokens)
-        returned = pd.Series(False, index=frame.index)
-        if 'negative_qty' in rules.return_methods and 'qty' in frame:
-            returned |= frame['qty'].lt(0)
-        if 'returned_qty_col' in rules.return_methods and 'returned_qty' in frame:
-            returned |= frame['returned_qty'].abs().gt(0)
-        if 'note_text' in rules.return_methods and rules.return_note_field in frame:
-            returned |= frame[rules.return_note_field].map(lambda v: any(_key(t) in (_key(v) or '') for t in rules.return_note_tokens))
-        if 'status_value' in rules.return_methods and 'status' in frame:
-            returned |= frame['status'].eq('returned')
-        if 'separate_return_table' in rules.return_methods:
-            returns = logical_frames.get(rules.separate_return_table)
-            if returns is None:
-                raise ValueError('Missing separate return table')
-            if 'order_id' in frame and 'order_id' in returns:
-                returned |= frame['order_id'].isin(returns['order_id'])
-            if table.role == 'lines' and 'qty' in returns:
-                keys = [k for k in ('order_id', 'product_id', 'product_name') if k in returns and k in frame]
-                if 'product_id' in keys and 'product_name' in keys:
-                    keys.remove('product_name')
-                if len(keys) < 2:
-                    raise ValueError('Return lines require order and product keys')
-                amounts = returns.groupby(keys, dropna=False)['qty'].sum().abs()
-                frame['returned_qty'] = [max(abs(r['returned_qty']) if present(r.get('returned_qty')) else 0,
-                                             amounts.get(tuple(r[k] for k in keys), 0)) for r in frame.to_dict('records')]
-        returned &= source_mask
-        if 'orders' in tables and 'order_id' in frame:
-            orders = tables['orders']
-            if 'status' not in orders:
-                orders['status'] = None
-            orders.loc[orders['order_id'].isin(frame.loc[returned, 'order_id']), 'status'] = 'returned'
+        try:
+            rules = profile.rules.get(table.name)
+            if rules is None:
+                continue
+            role = table.role if table.role in TABLES else 'other:' + table.name
+            role = 'lines' if table.role == 'sales' else role
+            if table.name not in logical_frames or role not in tables:
+                continue
+            frame = tables[role]
+            source_mask = frame['_source'].isin([s.name for s in table.sources])
+            if table.role == 'orders':
+                if 'status' not in frame:
+                    frame['status'] = None
+                if rules.default_status:
+                    frame.loc[source_mask, 'status'] = frame.loc[source_mask, 'status'].fillna(rules.default_status)
+                if rules.walkin_field and rules.walkin_field in frame:
+                    tokens = {_key(t) for t in rules.walkin_tokens}
+                    frame.loc[source_mask, 'is_walkin'] = frame.loc[source_mask, rules.walkin_field].map(lambda v: _key(v) in tokens)
+            returned = pd.Series(False, index=frame.index)
+            if 'negative_qty' in rules.return_methods and 'qty' in frame:
+                returned |= frame['qty'].lt(0)
+            if 'returned_qty_col' in rules.return_methods and 'returned_qty' in frame:
+                returned |= frame['returned_qty'].abs().gt(0)
+            if 'note_text' in rules.return_methods and rules.return_note_field in frame:
+                returned |= frame[rules.return_note_field].map(lambda v: any(_key(t) in (_key(v) or '') for t in rules.return_note_tokens))
+            if 'status_value' in rules.return_methods and 'status' in frame:
+                returned |= frame['status'].eq('returned')
+            if 'separate_return_table' in rules.return_methods:
+                returns = logical_frames.get(rules.separate_return_table)
+                if returns is None:
+                    warnings.append(dict(table=table.name, kind='return_rules', message='Missing separate return table'))
+                    continue
+                if 'order_id' in frame and 'order_id' in returns:
+                    returned |= frame['order_id'].isin(returns['order_id'])
+                if table.role in ('lines', 'sales') and 'qty' in returns:
+                    keys = [k for k in ('order_id', 'product_id', 'product_name') if k in returns and k in frame]
+                    if 'product_id' in keys and 'product_name' in keys:
+                        keys.remove('product_name')
+                    if len(keys) < 2:
+                        warnings.append(dict(table=table.name, kind='return_rules', message='Return lines require order and product keys'))
+                        continue
+                    amounts = returns.groupby(keys, dropna=False)['qty'].sum().abs()
+                    frame['returned_qty'] = [max(abs(r['returned_qty']) if present(r.get('returned_qty')) else 0,
+                                                 amounts.get(tuple(r[k] for k in keys), 0)) for r in frame.to_dict('records')]
+            returned &= source_mask
+            if 'orders' in tables and 'order_id' in frame:
+                orders = tables['orders']
+                if 'status' not in orders:
+                    orders['status'] = None
+                orders.loc[orders['order_id'].isin(frame.loc[returned, 'order_id']), 'status'] = 'returned'
+        except Exception as exc:
+            warnings.append(dict(table=table.name, kind='skipped_rules', message=f'{type(exc).__name__}: {exc}'))
     for role, frame in tables.items():
         if role == 'orders' and 'source' not in frame:
             frame['source'] = frame['_source']
@@ -416,7 +491,7 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame]):
             extras = [c for c in frame if c.startswith('x_')]
             frame['extra'] = [{c: r[c] for c in extras if present(r[c])} for r in frame.to_dict('records')]
         # Builder-only join flags and source lineage stay in diagnostics, not user tables.
-    diagnostics = dict(parse=metrics, duplicate_lines_removed=duplicates, order_conflicts=conflicts,
+    diagnostics = dict(warnings=warnings, parse=metrics, duplicate_lines_removed=duplicates, order_conflicts=conflicts,
                        join_coverage={f'{role}->{c[6:]}': dict(total=len(frame), matched=int(frame[c].sum()),
                                       examples=sample(frame.loc[~frame[c], [k for k in frame if not k.startswith('_')]]))
                                       for role, frame in tables.items() for c in frame if c.startswith('_join_')})
@@ -442,7 +517,7 @@ def save_tables(tables, diagnostics, profile, destination):
             stored = frame.copy()
             for column in stored:
                 if any(isinstance(value, (dict, list)) for value in stored[column]):
-                    stored[column] = stored[column].map(lambda v: json.dumps(v if present(v) else None, ensure_ascii=False))
+                    stored[column] = stored[column].map(lambda v: json.dumps(v if present(v) else None, ensure_ascii=False, default=json_default))
                     manifest['json_columns'].setdefault(role, []).append(column)
             stored.to_parquet(path, index=False)
         else:
@@ -455,12 +530,14 @@ def save_tables(tables, diagnostics, profile, destination):
         for filename in json.loads(old.read_text())['tables'].values():
             if filename not in manifest['tables'].values():
                 (folder / Path(filename).name).unlink(missing_ok=True)
-    old.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')
+    old.write_text(json.dumps(manifest, ensure_ascii=False, indent=2, default=json_default) + '\n')
     return manifest
 
 
 def build_shop(profile, shop_folder, destination):
-    tables, diagnostics = build(profile, read_shop(shop_folder))
+    errors = []
+    tables, diagnostics = build(profile, read_shop(shop_folder, errors=errors))
+    diagnostics['warnings'].extend(errors)
     save_tables(tables, diagnostics, profile, destination)
     return tables, diagnostics
 

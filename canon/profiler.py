@@ -10,7 +10,7 @@ import unicodedata
 
 from canon.builder import extra_names
 from canon.profile import DateRange, Mapping, Profile, Repair, Roles, Rules, Units, Values
-from canon.schema import TABLES
+from canon.schema import TABLES, fields_for
 from llm.batch import prepare, write_jsonl
 from scripts.common import read_jsonl
 
@@ -22,8 +22,8 @@ All source columns must survive: map to one canonical field or extra with its RE
 description. Never invent dates, conversions, statuses, or capabilities. Think carefully.'''
 
 TASKS = {
-    'A': 'Classify EVERY source group into canonical roles or other:<label>. Each group already unions identical normalized column sets; answer once per group using source.name exactly, never enumerate members. members uses templates with digit tuples substituted into {} slots. Group split/year/month sources into logical tables. A combined order/line export may supply both orders and lines. List each logical table once. header_row is a 1-based override ONLY when detection is wrong; year comes from sheet/source/README for yearless dates (member years in names are restored automatically). Preserve domain-specific sources as other tables.',
-    'B': 'Map EVERY column in this source group for this logical table. Answer once using source.name exactly; never enumerate members. members uses templates with digit tuples substituted into {} slots. Set columns={source_name:{source_column:instruction}}. canonical field or extra. Include README descriptions for extra columns. Hints: kind, date_format (Python strptime), dayfirst, decimal; use qty for quantity-with-unit text. Mark semantic status/note/payment/channel/walkin on relevant extra columns. Unit conversion tables use product, unit, factor_to_base, parent_unit. Do not map two source columns to one canonical field.',
+    'A': 'Classify EVERY source group into canonical roles or other:<label>. Each group already unions identical normalized column sets; answer once per group using source.name exactly, never enumerate members. members uses templates with digit tuples substituted into {} slots. Group split/year/month sources into logical tables. Use role sales for a flat export: mỗi dòng một mặt hàng của đơn, thông tin đơn lặp lại trên các dòng. Separate orders and lines roles are for separate header/detail tables. List each logical table once. header_row is a 1-based override ONLY when detection is wrong; year comes from sheet/source/README for yearless dates (member years in names are restored automatically). Preserve domain-specific sources as other tables.',
+    'B': 'Map EVERY column in this source group for this logical table. Answer once using source.name exactly; never enumerate members. members uses templates with digit tuples substituted into {} slots. Set columns={source_name:{source_column:instruction}}. canonical field or extra. Include README descriptions for extra columns. Hints: kind, date_format (Python strptime), dayfirst, decimal; use qty for quantity-with-unit text. Mark semantic status/note/payment/channel/walkin on relevant extra columns. Unit conversion tables use product, unit, factor_to_base, parent_unit. Map repeated order-level columns to Order fields for sales/lines, including status, order_date and customer fields. Existing extra value maps can provide semantic evidence; remap those columns when a canonical field exists. Do not map two source columns to one canonical field.',
     'C': 'Produce rules for this logical table. Enumerate value_maps for EVERY supplied distinct status/note/payment/channel/walkin value, keys are canonical fields or the supplied x_* names. Status targets: completed/cancelled/returned/delivering; payment targets: cash/transfer/ewallet/cod/debt/card/other; boolean targets: true/false. Note/channel text may remain unchanged. Define return_methods, walkin tokens, and fill_down canonical fields (include order_id for continuation rows). default_status ONLY if README explicitly warrants it. separate_return_table references a logical table name. No unknown-status fallback.',
     'D': 'Extract unit conversions from README as product/unit/factor_to_base triples. table references a mapped logical conversion table if present. chained=true when factors are relative to parent_unit rather than base. Include the base unit with factor 1 to terminate every chain. Product keys must match the exports (use * ONLY for explicitly global rules). quantities_are_base=true ONLY if README explicitly says sold quantities are already base quantities. Unknown conversions remain unknown.',
     'E': 'Extract first and last dates of the dataset from README, ISO YYYY-MM-DD. last is the data end date (Dữ liệu có đến hết...), not today. Unknown boundaries are null.',
@@ -55,7 +55,7 @@ def requests_for(shop, kind, key, context):
 
 
 def _canonical():
-    return {name: {field: str(info.annotation) for field, info in model.model_fields.items()}
+    return {name: {field: str(info.annotation) for field, info in fields_for(name).items()}
             for name, model in TABLES.items()}
 
 
@@ -128,7 +128,7 @@ def _rules_sample(sample, request, table_name):
     rules = candidates[0]
     for field, mapping in rules['value_maps'].items():
         enum = None
-        if field == 'status' and context['table']['role'] in ('orders', 'lines'):
+        if field == 'status' and context['table']['role'] in ('orders', 'lines', 'sales'):
             enum = {'completed', 'cancelled', 'returned', 'delivering'}
         elif field in ('payment_method', 'method'):
             enum = {'cash', 'transfer', 'ewallet', 'cod', 'debt', 'card', 'other'}
@@ -203,10 +203,16 @@ def _values_context(profile, table, inventory, frames):
     names = extra_names(sorted({c for mapping in columns.values() for c in mapping}))
     from canon.builder import _source_frame
     for source in table.sources:
-        frame = _source_frame(frames[source.name], source)
+        frame = _source_frame(frames[source.name], source) if frames is not None else None
         for column, hint in columns[source.name].items():
             target = hint.field if hint.field != 'extra' else names[column]
             if hint.semantic or target in ('status', 'note', 'payment_method', 'method', 'channel', 'is_walkin', 'is_marketplace'):
+                if frame is None:
+                    stats = next(s for s in inventory['sources'] if s['name'] == source.name)['column_stats'][column]
+                    values = list(dict.fromkeys([v['value'] for v in stats['top15']] + stats['examples']))
+                    selected.append(dict(source=source.name, column=column, field=target, semantic=hint.semantic,
+                                         n_distinct=stats['n_distinct'], values=values, complete=len(values) == stats['n_distinct']))
+                    continue
                 counts = frame[column][frame[column].str.strip().ne('')].value_counts()
                 values = list(counts.index if len(counts) <= 200 else counts.head(15).index)
                 selected.append(dict(source=source.name, column=column, field=target,
@@ -215,10 +221,13 @@ def _values_context(profile, table, inventory, frames):
     return selected
 
 
-def prepare_stage(stage, inventories, profiles, directory, *, frames=None, reports=None):
+def prepare_stage(stage, inventories, profiles, directory, *, frames=None, reports=None, only_affected=False):
     """One upload batch per stage across all shops. C includes independent C/D/E calls."""
     records = []
     for shop, inventory in inventories.items():
+        selected = profiles.get(shop)
+        if only_affected and not getattr(selected, 'affected_' + stage.lower()):
+            continue
         shop_frames = frames(shop) if callable(frames) else (frames or {}).get(shop)
         profile = profiles.get(shop, Profile(shop=shop))
         readme = inventory['readme']
@@ -232,6 +241,8 @@ def prepare_stage(stage, inventories, profiles, directory, *, frames=None, repor
             if not profile.tables:
                 raise ValueError(f'{shop}: collect A before B')
             for table in profile.tables:
+                if only_affected and table.name not in profile.affected_b:
+                    continue
                 metadata_sources = []
                 for source in table.sources:
                     metadata = next(s for s in inventory['sources'] if s['name'] == source.name)
@@ -260,11 +271,15 @@ def prepare_stage(stage, inventories, profiles, directory, *, frames=None, repor
                     table_context = dict(name=table.name, role=table.role, description=table.description)
                     for request in requests_for(shop, 'B', [table.name, group['name']],
                                                 dict(context, table=table_context, source=metadata,
+                                                     previous_mapping=profile.mappings[table.name].model_dump()['columns'].get(group['members'][0]['name'], {}) if table.name in profile.mappings else {},
+                                                     previous_rules=profile.rules[table.name].model_dump() if table.name in profile.rules else {},
                                                      canonical=_canonical().get(table.role, _canonical()))):
                         request['source_groups'] = {group['name']: {s['name']: s['columns'] for s in group['members']}}
                         records.append(request)
         elif stage == 'C':
             for table in profile.tables:
+                if only_affected and table.name not in profile.affected_c:
+                    continue
                 if table.name not in profile.mappings:
                     raise ValueError(f'{shop}: collect B before C')
                 records += list(requests_for(shop, 'C', table.name,
@@ -273,7 +288,7 @@ def prepare_stage(stage, inventories, profiles, directory, *, frames=None, repor
             unit_tables = [t for t in profile.tables if t.role == 'unit_conversions']
             unit_context = dict(context, tables=[dict(name=t.name, role=t.role) for t in profile.tables],
                                 unit_mappings={t.name: profile.mappings[t.name].model_dump() for t in unit_tables})
-            for kind in ('D', 'E'):
+            for kind in (() if only_affected else ('D', 'E')):
                 records += list(requests_for(shop, kind, '', unit_context if kind == 'D' else context))
         elif stage == 'repair':
             report = reports[shop]
@@ -405,6 +420,12 @@ def _cover_roles(combined, samples, confidence):
 def collect_stage(requests_path, responses_path, profiles, inventories):
     """Vote parseable samples, recording failures without mutating caller profiles."""
     requests = read_jsonl(requests_path)
+    for request_id, request in requests.items():
+        shop, kind, key, _ = json.loads(request_id)
+        if kind == 'C':
+            context = json.loads(request['messages'][1]['content'])
+            if 'mapping' in context and context['mapping'] != profiles[shop].mappings[key].model_dump():
+                raise ValueError('Mapping changed after C preparation; prepare Stage C again after collecting B')
     responses = read_jsonl(responses_path)
     extra = set(responses) - set(requests)
     if extra:
@@ -514,8 +535,13 @@ def collect_stage(requests_path, responses_path, profiles, inventories):
                     else:
                         raise ValueError(f'{shop}/{member}: B must map every source column')
             profile.mappings.setdefault(table_name, Mapping(columns={})).columns.update(expanded)
+            if table_name in profile.affected_b:
+                profile.affected_b.remove(table_name)
+                profile.confidence['sales_union/' + table_name] = 1
         elif kind == 'C':
             profile.rules.update(result.rules)
+            if key in profile.affected_c:
+                profile.affected_c.remove(key)
         elif kind == 'D':
             profile.units = result
         elif kind == 'E':
