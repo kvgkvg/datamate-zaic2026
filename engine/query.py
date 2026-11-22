@@ -88,7 +88,7 @@ class EntityResolver:
                 choices.setdefault(str(code),(str(name),set()))[1].update([str(code),str(name),*aliases])
         if dim in ('product','product_id','product_name'):
             for key,r in s.products.items(): add(key,r.get('name'),r.get('aliases') or [])
-        elif dim in ('category','active_ingredient','ingredient'):
+        elif dim in ('category','active_ingredient','ingredient','brand'):
             col='active_ingredient' if dim=='ingredient' else dim
             for r in s.products.values(): add(r.get(col),r.get(col))
         elif dim in ('customer','customer_id'):
@@ -99,13 +99,7 @@ class EntityResolver:
         elif dim=='supplier':
             for r in s.tables.get('purchases',[]): add(r.get('supplier'),r.get('supplier'))
         else:
-            # Literal recorded categories (boolean flags, channel, units, etc.)
-            # need no fuzzy name model, but must exist in the source catalogue.
-            for rows in s.tables.values():
-                for r in rows:
-                    value = r.get(dim)
-                    if isinstance(value,(str,bool,int,float)): add(value,value)
-            if not choices: raise Abstain(f'Chiều không hỗ trợ phân giải: {dim}', 'unsupported_dimension')
+            raise Abstain(f'Chiều không hỗ trợ phân giải: {dim}', 'unsupported_dimension')
         needle=folded(text)
         return sorted([Candidate(k,name,max(100.0 if needle==folded(a) else WRatio(needle,folded(a)) for a in aliases))
                        for k,(name,aliases) in choices.items()],key=lambda c:(-c.score,c.code))
@@ -116,6 +110,24 @@ class EntityResolver:
         if len(candidates)>1 and candidates[0].score-candidates[1].score<margin:
             raise Ambiguous('Tên thực thể không duy nhất',candidates[:5])
         return candidates[0]
+
+    def resolve_filter(self, dim, text):
+        from nlu.entities import ALIASES
+        if not isinstance(text, str): raise Abstain('Giá trị thực thể phải là chuỗi', 'invalid_spec')
+        dim = ALIASES.get(dim, dim)
+        if dim == 'product':
+            categories = [c for c in self.candidates('category', text)
+                          if folded(c.code) == folded(text)]
+            if len(categories) == 1: return 'category', categories[0]
+            products = self.candidates('product', text)
+            if products and products[0].score == 100:
+                return dim, self.resolve(dim, text)
+            needle = folded(text)
+            supersets = [c for c in products
+                         if needle and needle != folded(c.name) and needle in folded(c.name)]
+            if len(supersets) > 1:
+                raise Ambiguous('Tên thực thể không duy nhất', supersets[:5])
+        return dim, self.resolve(dim, text)
 
 
 def format_value(value, output_type, kind='qty'):
@@ -169,6 +181,9 @@ def execute(shop, spec, *, calendar_path=None):
             spec, _ = repair_spec(spec)
             q = QuerySpec.model_validate(spec)
         else: q = spec
+        from nlu.entities import screen_entities, ALIASES, ENTITY_DIMS
+        q = q.model_copy(deep=True)
+        dropped = screen_entities(q, shop.as_of)
         from .capabilities import unrecorded_concept
         needed = [f.dim for f in q.filters]+q.group_by+[e.dim for e in q.entities]
         if isinstance(q.params.get('capability_concept'),str): needed.append(q.params['capability_concept'])
@@ -214,25 +229,39 @@ def execute(shop, spec, *, calendar_path=None):
             raise Abstain('Tham số không phải QuerySpec có cấu trúc')
         if q.measure == 'most_popular_item' and q.output.type == 'list' and not q.group_by:
             params['k'] = q.rank.k if q.rank and q.rank.k else len(shop.products)
-        for mention in mentions:
-            candidate=EntityResolver(shop).resolve(mention.dim,mention.text)
-            dim={'ingredient':'active_ingredient','staff':'staff_id','product_name':'product'}.get(mention.dim,mention.dim)
-            value = {'true':True,'false':False}.get(candidate.code.casefold(),candidate.code) if dim.startswith('is_') else candidate.code
-            filters.append(Filter(dim=dim,value=value)); resolved.append(candidate.__dict__)
-        # Resolve names in filters as well as entities. Otherwise a raw name
-        # AND its resolved code produce an empty result for the same product.
-        named_dims = {'product','product_id','customer','customer_id','staff_id','category','active_ingredient'}
+        resolver = EntityResolver(shop)
+        # Canonicalize existing filters first: they must be valid before they
+        # can cover an unresolved redundant model mention.
         for f in filters:
-            if f.dim not in named_dims: continue
+            dim = ALIASES.get(f.dim, f.dim)
+            if dim not in ENTITY_DIMS: continue
             def canonical(value):
                 if not isinstance(value,str): raise Abstain('Giá trị thực thể phải là chuỗi', 'invalid_spec')
-                candidate = EntityResolver(shop).resolve(f.dim,value)
+                candidate = resolver.resolve(dim, value)
                 resolved.append(candidate.__dict__)
                 return candidate.code
-            if f.op in ('eq','ne'):
-                f.value = canonical(f.value)
+            if f.op == 'eq':
+                f.dim, candidate = resolver.resolve_filter(dim, f.value)
+                f.value = candidate.code
+                resolved.append(candidate.__dict__)
+            elif f.op == 'ne': f.value = canonical(f.value)
             elif f.op in ('in','not_in'):
                 f.values = [canonical(v) for v in (f.values if f.values is not None else f.value)]
+        from nlu.entities import drop_reason
+        for mention in mentions:
+            reason = drop_reason(mention.dim, mention.text, shop.as_of)
+            if reason:
+                dropped[reason] = dropped.get(reason, 0) + 1
+                continue
+            dim = ALIASES.get(mention.dim, mention.dim)
+            try:
+                dim, candidate = resolver.resolve_filter(dim, mention.text)
+            except Ambiguous:
+                if not any(ALIASES.get(f.dim, f.dim) == dim for f in filters): raise
+                dropped['covered_unresolved'] = dropped.get('covered_unresolved', 0) + 1
+                continue
+            filters.append(Filter(dim=dim,value=candidate.code))
+            resolved.append(candidate.__dict__)
         kind=REGISTRY[q.measure].output_kind
         collection_measure = REGISTRY[q.measure].default_aggregation == 'list' and kind == 'name'
         grouped_cache = {}
@@ -333,7 +362,7 @@ def execute(shop, spec, *, calendar_path=None):
             raise Abstain('Kết quả không phải một số')
         if q.output.type=='list' and not isinstance(value,list): raise Abstain('Kết quả không phải danh sách')
         return Result(value,q.output.type,{'measure':q.measure,'period':{'start':p.start.isoformat(),'end':p.end.isoformat()},
-                                           'as_of':shop.as_of.isoformat(),'entities':resolved,'filters':[f.model_dump() for f in filters],
+                                           'entity_mentions_dropped':dropped,'as_of':shop.as_of.isoformat(),'entities':resolved,'filters':[f.model_dump() for f in filters],
                                            'derivations':shop.metadata.get('derivations',{})})
     except (Unanswerable,Abstain) as error: return error
 

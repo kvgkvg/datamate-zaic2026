@@ -42,6 +42,13 @@ def parse_question_sample(row, question):
 def phrase_repairs(spec, question):
     """Rulebook wording only; no shop IDs, answers, or example entities."""
     text = fold(normalize(question)); changes = []
+    # Remove the payment use of "trả" before looking for independent returns.
+    payment = r'\b(?:tra|thanh toan)\s+(?:bang|qua)\b'
+    if re.search(payment, text) and not re.search(r'\b(?:tra|hoan|returned|return)\b', re.sub(payment, '', text)):
+        filters = spec.get('filters', [])
+        spec['filters'] = [f for f in filters if not (f.get('dim') == 'status'
+                            and f.get('op', 'eq') == 'eq' and f.get('value') == 'returned')]
+        if len(spec['filters']) != len(filters): changes.append('phrase:payment_not_returned')
     output = spec.setdefault('output', {'type':'number'})
     if re.search(r'trung binh (?:moi|mot) don|gia tri trung binh (?:cua )?(?:mot|moi) don', text):
         spec.update(measure='avg_order_value', compare_op=None, compare_period=None)
@@ -116,7 +123,8 @@ def _catalog(shop):
     def add(dim, code, name):
         if code is not None and name:
             name = fold(normalize(name))
-            if len(name)>=4: choices.add((dim,str(code),name))
+            from .entities import drop_reason
+            if len(name)>=4 and not drop_reason(dim, name, shop.as_of): choices.add((dim,str(code),name))
     for code, row in shop.products.items():
         add('product',code,row.get('name'))
         for alias in row.get('aliases') or []: add('product',code,alias)
@@ -148,6 +156,8 @@ def entity_overrides(spec, text, shop):
             # Word boundaries prevent a short name matching inside another name.
             if ratio(name,window)>=90 and partial_ratio(name,window)>=90:
                 found.append((len(name),ratio(name,window),dim,code,i,i+n))
+    exact_categories = {(r[4],r[5]) for r in found if r[2]=='category' and r[1]==100}
+    found = [r for r in found if not (r[2]=='product' and (r[4],r[5]) in exact_categories)]
     if not found: return []
     found.sort(reverse=True)
     best = found[0]

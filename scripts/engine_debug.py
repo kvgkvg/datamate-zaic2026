@@ -123,6 +123,11 @@ def main():
     nlu = temporal_stats(questions, [row for rows in grouped.values() for row in rows], ranges)
     nlu['overrides'] = dict(Counter(change for row in outputs for change in row['execution'].get('nlu_changes', [])))
     nlu['entity_filter_additions'] = dict(Counter(change for row in outputs for change in row['execution'].get('entity_filter_additions', [])))
+    dropped = Counter()
+    for row in outputs:
+        dropped.update(row['execution'].get('entity_mentions_dropped', {}))
+        dropped.update(row['execution'].get('evidence', {}).get('entity_mentions_dropped', {}))
+    nlu['entity_mentions_dropped'] = dict(dropped)
     nlu['entity_ambiguity_abstentions'] = sum(row['execution'].get('entity_filter_ambiguity',False) for row in outputs)
     (args.output_dir/'temporal.json').write_text(json.dumps(nlu,indent=2)+'\n')
     timeouts = sum('timeout' in row['execution'].get('error','').lower() for row in outputs)

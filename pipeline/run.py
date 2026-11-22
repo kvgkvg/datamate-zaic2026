@@ -81,6 +81,8 @@ def execute_shop(task, *, shop=None):
             result['data_range'] = dict(start=str(shop.data_start),end=str(shop.data_end))
             question = questions[row['question_id']]
             spec, repairs, result['nlu_changes'] = parse_question_sample(row, question)
+            from nlu.entities import screen_entities
+            result['entity_mentions_dropped'] = screen_entities(spec, question['as_of_date'])
             try:
                 result['entity_filter_additions'] = entity_overrides(spec, question['question'], shop)
             except Ambiguous:
