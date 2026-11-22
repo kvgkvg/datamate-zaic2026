@@ -108,8 +108,9 @@ class PipelineTests(unittest.TestCase):
             apply(public,calib)
             with self.assertRaises(ValueError): bootstrap(public,self.data,self.bank)
             with self.assertRaises(ValueError): calibrate(public,self.data)
-            # Resume protects against silently changing the bank or generation setup.
-            with self.assertRaises(ValueError): self.pipeline('train','vote')
+            # Generation refuses changed inputs; exec/vote may replay stored specs (recorded in replay.json).
+            with self.assertRaises(ValueError): self.pipeline('train','gen')
+            self.pipeline('train','vote')
         self.assertTrue(any('eta_s' in line for line in (folder/'progress.log').read_text().splitlines()))
 
     def test_invalid_specs_abstain_and_ties(self):
