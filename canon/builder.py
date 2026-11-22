@@ -52,19 +52,28 @@ def number(value, decimal='auto', quantity=False):
     text = str(value).strip().lower().replace('\u00a0', '').replace(' ', '')
     negative = text.startswith('(') and text.endswith(')')
     text = text.strip('()')
+    if not quantity:
+        text = re.sub(r'(?:vnđ|vnd|đ|₫)$', '', text)
+        compact = re.fullmatch(r'([+-]?\d+)(?:tr|triệu)(\d{0,3})', text)
+        if compact:
+            whole, fraction = compact.groups()
+            sign = -1 if whole.startswith('-') else 1
+            return (int(whole) * 1000000 + sign * int(fraction.ljust(3, '0') or '0') * 1000) * (-1 if negative else 1)
     match = re.match(r'^[₫đ$€£]*([+-]?(?:\d[\d.,]*|[.,]\d+))(.*)$', text)
     if not match:
         return None
     raw, suffix = match.groups()
     multiplier = 1
     if not quantity:
-        if suffix in ('k', 'kđ'):
+        if suffix in ('k', 'nghìn', 'ngàn'):
             multiplier = 1000
         elif suffix in ('tr', 'triệu'):
             multiplier = 1000000
         elif suffix not in ('', 'đ', '₫', 'vnd', '$', '€', '£'):
             return None
-    if decimal != 'auto':
+    if re.fullmatch(r'[+-]?\d{1,3}([.,]\d{3})+', raw):
+        raw = raw.replace(',', '').replace('.', '')
+    elif decimal != 'auto':
         raw = raw.replace(',' if decimal == '.' else '.', '').replace(decimal, '.')
     elif ',' in raw and '.' in raw:
         dec = ',' if raw.rfind(',') > raw.rfind('.') else '.'
@@ -85,7 +94,7 @@ def number(value, decimal='auto', quantity=False):
         return None
 
 
-def parse_date(value, hint=None, year=None):
+def parse_date(value, hint=None, year=None, month=None):
     if not present(value):
         return None
     if isinstance(value, (date, datetime, pd.Timestamp)):
@@ -94,18 +103,19 @@ def parse_date(value, hint=None, year=None):
     try:
         if re.fullmatch(r'\d{5}(?:\.\d+)?', text):
             return pd.Timestamp(datetime(1899, 12, 30) + timedelta(days=float(text)))
+        if re.fullmatch(r'\d{1,2}[-/]\d{1,2}', text):
+            if year is None:
+                return None
+            day, row_month = map(int, re.split(r'[-/]', text))
+            if month is not None and row_month != month:
+                return None
+            return pd.Timestamp(datetime(year, row_month, day))
         if hint and hint.date_format:
             try:
                 return pd.Timestamp(datetime.strptime(text, hint.date_format))
             except ValueError:
                 pass  # Also accept the normalized Vietnamese representation below.
         text = re.sub(r'(\d+)\s+thg\s+(\d+)\s+(\d{4})', r'\1/\2/\3', text, flags=re.I)
-        if hint and hint.date_format:
-            return pd.Timestamp(datetime.strptime(text, hint.date_format))
-        if re.fullmatch(r'\d{1,2}[-/]\d{1,2}', text):
-            if year is None:
-                return None
-            text += '/' + str(year)
         # Never use today's year for incomplete dates.
         if not re.search(r'\d{4}|\d{1,2}[-/]\d{1,2}[-/]\d{2}', text):
             return None
@@ -113,6 +123,19 @@ def parse_date(value, hint=None, year=None):
         return pd.Timestamp(pd.to_datetime(text, dayfirst=False if iso else (hint.dayfirst if hint else True), errors='raise'))
     except (ValueError, TypeError, OverflowError):
         return None
+
+
+def source_period(name):
+    """Use the sheet's period first, then the containing file's period."""
+    year = month = None
+    for part in reversed(name.split('::')):
+        match = re.search(r'(?<!\d)(?:t|thang|month)?\s*(0?[1-9]|1[0-2])[-_ /](20\d{2})(?!\d)', part, re.I)
+        if match:
+            return int(match[2]), int(match[1])
+        match = re.search(r'(?<!\d)(20\d{2})(?!\d)', part)
+        if match and year is None:
+            year = int(match[1])
+    return year, month
 
 
 def boolean(value):
@@ -144,6 +167,7 @@ def _mapped(profile, table, frames, metrics):
     descriptions = profile.extra_columns.setdefault(table.name, {})
     for source in table.sources:
         frame = _source_frame(frames[source.name], source)
+        source_year, source_month = source_period(source.name)
         columns = dict(mapping.columns[source.name])
         allowed = fields_for(table.role) if table.role in TABLES else set().union(*(m.model_fields for m in TABLES.values()))
         demoted = []
@@ -202,7 +226,7 @@ def _mapped(profile, table, frames, metrics):
                         return match[1].strip() or None if match else None
                     out['unit'] = values.map(unit)
             elif kind == 'date':
-                parsed = values.map(lambda v: parse_date(v, hint, source.year))
+                parsed = values.map(lambda v: parse_date(v, hint, source.year or source_year, source_month))
             elif kind == 'bool':
                 parsed = values.map(boolean)
             else:
@@ -258,29 +282,66 @@ def _mapped(profile, table, frames, metrics):
     return pd.concat(parts, ignore_index=True, sort=False)
 
 
+def _status_text(value):
+    return slug(str(value)).replace('_', ' ') if present(value) else ''
+
+
+def _status_lexicon(value):
+    text = _status_text(value)
+    if text in {'completed', 'cancelled', 'returned', 'delivering'}:
+        return text
+    for tokens, status in [
+        (('huy',), 'cancelled'),
+        (('tra hang', 'hoan tra', 'tra ve', 'tra lai', 'hoan hang', 'doi tra'), 'returned'),
+        (('dang giao', 'van chuyen'), 'delivering'),
+        (('xong', 'hoan thanh', 'da giao', 'thanh cong', 'ok'), 'completed'),
+    ]:
+        if any(re.search(r'\b' + re.escape(token) + r'\b', text) for token in tokens):
+            return status
+    return None
+
+
 def _statuses(frame, rules):
-    """Apply note tokens before the no-status-column default (rulebook section 8)."""
+    """Resolve each row in priority order; retain the deciding layer for orders."""
     statuses = {'completed', 'cancelled', 'returned', 'delivering'}
-    if 'status' not in frame:
+    has_status = 'status' in frame
+    if not has_status:
         frame['status'] = None
-        default = rules.default_status if rules and rules.default_status else 'completed'
-    else:
-        default = rules.default_status if rules else None
+    frame['status'] = frame['status'].astype(object)
+    layer = pd.Series(None, index=frame.index, dtype=object)
+    mapped = frame['status'].isin(statuses)
+    layer.loc[mapped] = 'value_map'
     note_field = rules.return_note_field if rules else 'note'
     if note_field in frame:
-        tokens = {'hủy': 'cancelled', 'huỷ': 'cancelled', 'trả hàng': 'returned',
-                  'hoàn hàng': 'returned', 'đang giao': 'delivering', 'hoàn thành': 'completed'}
-        if rules:
-            tokens.update({t: 'returned' for t in rules.return_note_tokens})
-            for key in (note_field, 'return_note_tokens'):
-                tokens.update({k: v for k, v in rules.value_maps.get(key, {}).items() if v in statuses})
-        def detect(value):
-            text = _key(value) or ''
-            return text if text in statuses else next((status for token, status in tokens.items() if _key(token) in text), None)
-        detected = frame[note_field].map(detect)
-        frame['status'] = frame['status'].where(frame['status'].map(present), detected)
-    if default:
-        frame['status'] = frame['status'].where(frame['status'].map(present), default)
+        note = frame[note_field]
+        mapping = rules.value_maps.get(note_field, {}) if rules else {}
+        detected = note.map(lambda v: mapping.get(str(v).strip()) if present(v) else None)
+        mask = layer.isna() & detected.isin(statuses)
+        frame.loc[mask, 'status'] = detected[mask]
+        layer.loc[mask] = 'value_map'
+    for field in ('status', note_field):
+        if field not in frame:
+            continue
+        detected = frame[field].map(_status_lexicon)
+        mask = layer.isna() & detected.notna()
+        frame.loc[mask, 'status'] = detected[mask]
+        layer.loc[mask] = 'lexicon'
+    returned = pd.Series(False, index=frame.index)
+    methods = rules.return_methods if rules else []
+    if 'negative_qty' in methods and 'qty' in frame:
+        returned |= frame['qty'].lt(0)
+    if 'returned_qty_col' in methods and 'returned_qty' in frame:
+        returned |= frame['returned_qty'].gt(0)
+    if rules and rules.return_note_tokens and note_field in frame:
+        returned |= frame[note_field].map(lambda v: any(_status_text(t) in _status_text(v) for t in rules.return_note_tokens if present(t)))
+    mask = layer.isna() & returned
+    frame.loc[mask, 'status'] = 'returned'
+    layer.loc[mask] = 'return_detection'
+    # An explicit unrecognized status remains visible. Notes without status default.
+    mask = layer.isna() & (~frame['status'].map(present) if has_status else True)
+    frame.loc[mask, 'status'] = rules.default_status if rules and rules.default_status else 'completed'
+    layer.loc[mask] = 'default'
+    frame['_status_layer'] = layer.fillna('unresolved')
 
 
 def _key(value):
@@ -399,6 +460,9 @@ def _order_headers(frame):
             values = grouped[column].agg(lambda xs: list(dict.fromkeys(v for v in xs if present(v))))
             if any(len(v) > 1 for v in values[column]):
                 result[column] = values[column]
+    if 'status' in frame and '_status_layer' in frame:
+        layers = frame.drop_duplicates(['order_id', 'status']).set_index(['order_id', 'status'])['_status_layer']
+        result['_status_layer'] = [layers.get((r.order_id, r.status), 'unresolved') for r in result.itertuples()]
     return result, conflicts
 
 
@@ -550,12 +614,17 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame]):
                     amounts = returns.groupby(keys, dropna=False)['qty'].sum().abs()
                     frame['returned_qty'] = [max(abs(r['returned_qty']) if present(r.get('returned_qty')) else 0,
                                                  amounts.get(tuple(r[k] for k in keys), 0)) for r in frame.to_dict('records')]
+            if 'separate_return_table' not in rules.return_methods and '_status_layer' in frame:
+                returned &= frame['_status_layer'].isin(['default', 'unresolved', 'return_detection'])
             returned &= source_mask
             if 'orders' in tables and 'order_id' in frame:
                 orders = tables['orders']
                 if 'status' not in orders:
                     orders['status'] = None
-                orders.loc[orders['order_id'].isin(frame.loc[returned, 'order_id']), 'status'] = 'returned'
+                mask = orders['order_id'].isin(frame.loc[returned, 'order_id'])
+                changed = mask & ~orders['status'].eq('returned')
+                orders.loc[mask, 'status'] = 'returned'
+                orders.loc[changed, '_status_layer'] = 'return_detection'
         except Exception as exc:
             warnings.append(dict(table=table.name, kind='skipped_rules', message=f'{type(exc).__name__}: {exc}'))
     for role, frame in tables.items():
@@ -565,12 +634,33 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame]):
             extras = [c for c in frame if c.startswith('x_')]
             frame['extra'] = [{c: r[c] for c in extras if present(r[c])} for r in frame.to_dict('records')]
         # Builder-only join flags and source lineage stay in diagnostics, not user tables.
-    diagnostics = dict(warnings=warnings, parse=metrics, duplicate_lines_removed=duplicates, order_conflicts=conflicts,
+    diagnostics = dict(status_layers=tables['orders']['_status_layer'].value_counts().to_dict() if 'orders' in tables else {},
+                       warnings=warnings, parse=metrics, duplicate_lines_removed=duplicates, order_conflicts=conflicts,
                        join_coverage={f'{role}->{c[6:]}': dict(total=len(frame), matched=int(frame[c].sum()),
                                       examples=sample(frame.loc[~frame[c], [k for k in frame if not k.startswith('_')]]))
                                       for role, frame in tables.items() for c in frame if c.startswith('_join_')})
     clean = {role: frame.drop(columns=[c for c in frame if c.startswith('_')]) for role, frame in tables.items()}
     return clean, diagnostics
+
+
+def coerce_schema(frame, role):
+    """Give Arrow one schema type per column, including all-null columns."""
+    stored = frame.copy()
+    fields = fields_for(role)
+    for column in stored:
+        values = stored[column]
+        if column in fields and column in NUMBERS:
+            parsed = values.map(number)
+            stored[column] = pd.array(parsed.map(lambda v: v if v is None or column != 'line_no' or v == int(v) else None), dtype='Int64' if column == 'line_no' else 'Float64')
+        elif column in fields and column in DATES:
+            stored[column] = pd.to_datetime(values.map(parse_date), errors='coerce')
+        elif column in fields and column in BOOLEANS:
+            stored[column] = pd.array(values.map(boolean), dtype='boolean')
+        elif column in fields and column in ('extra', 'aliases'):
+            continue  # Serialized as JSON with round-trip metadata below.
+        else:
+            stored[column] = values.map(lambda v: json.dumps(v, ensure_ascii=False, default=json_default) if isinstance(v, (dict, list)) else str(v) if present(v) else None).astype('string')
+    return stored
 
 
 def save_tables(tables, diagnostics, profile, destination):
@@ -588,10 +678,10 @@ def save_tables(tables, diagnostics, profile, destination):
         filename = ('other_' + slug(role[6:]) + '_' + hashlib.sha256(role.encode()).hexdigest()[:8] if role.startswith('other:') else role) + '.' + extension
         path = folder / filename
         if extension == 'parquet':
-            stored = frame.copy()
+            stored = coerce_schema(frame, role)
             for column in stored:
-                if any(isinstance(value, (dict, list)) for value in stored[column]):
-                    stored[column] = stored[column].map(lambda v: json.dumps(v if present(v) else None, ensure_ascii=False, default=json_default))
+                if any(isinstance(value, (dict, list)) for value in frame[column]):
+                    stored[column] = frame[column].map(lambda v: json.dumps(v if present(v) else None, ensure_ascii=False, default=json_default)).astype('string')
                     manifest['json_columns'].setdefault(role, []).append(column)
             stored.to_parquet(path, index=False)
         else:

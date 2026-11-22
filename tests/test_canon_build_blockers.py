@@ -125,3 +125,75 @@ class BuildBlockersTests(unittest.TestCase):
         lines.loc[0, 'qty_base'] = None
         self.assertFalse(validate(p, dict(orders=orders, lines=lines), d)['passed'])
         self.assertFalse(validate(p, dict(orders=orders, lines=lines.iloc[:0]), d)['passed'])
+
+    def test_money_shorthand_and_grouping_override_decimal_hint(self):
+        from canon.builder import number
+        for text, expected in [('1tr270', 1270000), ('12tr500', 12500000),
+                               ('5tr520', 5520000), ('10tr750', 10750000),
+                               ('1tr5', 1500000), ('2tr', 2000000), ('-1tr5', -1500000),
+                               ('2 nghìn', 2000), ('3 ngàn', 3000), ('4k VNĐ', 4000),
+                               ('1,540,000', 1540000), ('26,173,000', 26173000),
+                               ('1.270.000đ', 1270000), ('1,5 triệu VND', 1500000)]:
+            with self.subTest(text=text):
+                self.assertEqual(number(text, decimal=','), expected)
+
+    def test_mixed_dates_with_format_hint_and_source_period(self):
+        from canon.builder import parse_date, source_period
+        from canon.profile import Column
+        hint = Column(field='order_date', description='', date_format='%d/%m/%Y')
+        values = ['01/06/2025', '2025-06-02', '3 thg 6 2025', 45812,
+                  pd.Timestamp('2025-06-05'), '06-06-2025']
+        self.assertTrue(all(parse_date(v, hint) is not None for v in values))
+        self.assertEqual(source_period('ledger.xlsx::T05-2025'), (2025, 5))
+        self.assertIsNone(parse_date('1/6', year=2025, month=5))
+        hint.date_format = '%d/%m'
+        self.assertEqual(parse_date('1/5', hint, year=2025, month=5).year, 2025)
+        self.assertIsNone(parse_date('1/5', hint))
+        p = profile({'Date': 'order_date'})
+        p.tables[0].sources[0].name = 'ledger.xlsx::T05-2025'
+        p.mappings['book'].columns['ledger.xlsx::T05-2025'] = p.mappings['book'].columns.pop('source')
+        tables, d = build(p, {'ledger.xlsx::T05-2025': pd.DataFrame({'Date': ['1/5', '31/5']})})
+        self.assertEqual(tables['orders']['order_date'].dt.year.tolist(), [2025, 2025])
+        self.assertEqual(next(m for m in d['parse'] if m.get('field') == 'order_date')['parsed'], 2)
+
+    def test_status_layers_and_malformed_maps(self):
+        from canon.profile import Rules
+        rules = Rules.model_validate(dict(value_maps={'status': {'completed': ['done']}, 'đã hủy': []}))
+        self.assertEqual(rules.value_maps['status'], {'done': 'completed'})
+        p = profile({'State': 'status', 'Memo': 'note', 'Qty': 'qty'},
+                    rules=dict(value_maps={'status': {'done': 'completed'}, 'đã hủy': []},
+                               return_methods=['negative_qty']))
+        data = pd.DataFrame({'State': ['done', 'KHÁCH HỦY', 'hoan tra', 'van chuyen', 'OK', None, None],
+                             'Memo': ['', '', '', '', '', '', 'routine'], 'Qty': [-1, 1, 1, 1, 1, -1, 1]})
+        tables, d = build(p, {'source': data})
+        self.assertEqual(tables['orders']['status'].tolist(),
+                         ['completed', 'cancelled', 'returned', 'delivering', 'completed', 'returned', 'completed'])
+        self.assertEqual(d['status_layers'], dict(lexicon=4, value_map=1, return_detection=1, default=1))
+
+    def test_schema_coercion_handles_mixed_and_all_null_columns(self):
+        from canon.builder import coerce_schema, save_tables, load_tables
+        import tempfile
+        frame = pd.DataFrame({'factor_to_base': ['1,500', 2.5, None],
+                              'product': [1, 'p', None], 'x_unknown': [2.5, 'returned', None]})
+        stored = coerce_schema(frame, 'unit_conversions')
+        self.assertEqual(str(stored['factor_to_base'].dtype), 'Float64')
+        self.assertEqual(stored['factor_to_base'].dropna().tolist(), [1500, 2.5])
+        self.assertEqual(str(stored['x_unknown'].dtype), 'string')
+        mixed = coerce_schema(pd.DataFrame({'status': [None, 1.0, 'returned']}), 'orders')
+        self.assertEqual(str(mixed['status'].dtype), 'string')
+        self.assertEqual(mixed['status'].dropna().tolist(), ['1.0', 'returned'])
+        try:
+            import pyarrow
+        except ImportError:
+            return
+        with tempfile.TemporaryDirectory() as folder:
+            save_tables({'unit_conversions': frame}, {}, profile({'Qty': 'qty'}), folder)
+            tables, _ = load_tables(folder)
+            self.assertEqual(tables['unit_conversions']['factor_to_base'].dropna().tolist(), [1500, 2.5])
+
+    def test_all_null_numeric_status_accepts_string_fallbacks(self):
+        from canon.builder import _statuses
+        frame = pd.DataFrame({'status': [float('nan')] * 3, 'note': ['trả hàng', '', 'đang giao']})
+        _statuses(frame, None)
+        self.assertEqual(frame['status'].tolist(), ['returned', 'completed', 'delivering'])
+        self.assertEqual(frame['_status_layer'].tolist(), ['lexicon', 'default', 'lexicon'])

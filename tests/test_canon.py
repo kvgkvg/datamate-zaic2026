@@ -155,7 +155,7 @@ class CanonTests(unittest.TestCase):
         for text, expected in [('38,000', 38000), ('38.000', 38000), ('1,5', 1.5),
                                ('1.234,50đ', 1234.5), ('38 k', 38000), ('(2.000)', -2000)]:
             self.assertEqual(number(text), expected)
-        self.assertEqual(number('1,000', ','), 1)
+        self.assertEqual(number('1,000', ','), 1000)
         self.assertEqual(number('1 bao 25kg', quantity=True), 1)
         for text in ['junk', '=SUM(A1)', '3bad', 'nan']:
             self.assertIsNone(number(text))

@@ -49,6 +49,31 @@ class Mapping(Contract):
 
 
 class Rules(Contract):
+    @model_validator(mode='before')
+    @classmethod
+    def normalize_value_maps(cls, data):
+        if not isinstance(data, dict) or not isinstance(data.get('value_maps'), dict):
+            return data
+        maps = {}
+        statuses = {'completed', 'cancelled', 'returned', 'delivering'}
+        for field, mapping in data['value_maps'].items():
+            if field in statuses and isinstance(mapping, list):
+                maps.setdefault('status', {}).update({v: field for v in mapping if isinstance(v, str)})
+                continue
+            if isinstance(mapping, str) and mapping in statuses:
+                maps.setdefault('status', {})[field] = mapping
+                continue
+            if not isinstance(mapping, dict):
+                continue  # Empty lists under raw values carry no decision.
+            normalized = {}
+            for raw, target in mapping.items():
+                if isinstance(target, str):
+                    normalized[raw] = target
+                elif raw in statuses and isinstance(target, list):
+                    normalized.update({v: raw for v in target if isinstance(v, str)})
+            maps.setdefault(field, {}).update(normalized)
+        return dict(data, value_maps=maps)
+
     value_maps: dict[str, dict[str, str]] = Field(default_factory=dict)
     fill_down: list[str] = Field(default_factory=list)
     default_status: Literal['completed', 'cancelled', 'returned', 'delivering'] | None = None
