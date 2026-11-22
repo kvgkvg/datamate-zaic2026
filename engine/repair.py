@@ -4,6 +4,38 @@ import json
 import re
 from .query import QuerySpec
 
+DIM_ALIASES = {'customer_name':'customer', 'product_name':'product',
+               'staff_name':'staff_id', 'staff':'staff_id', 'category_name':'category',
+               'ingredient':'active_ingredient'}
+
+
+def sample_json(row):
+    """Accept fences/preambles or missing closing braces, never invent values."""
+    if not row.get('content'): return deepcopy(row['spec'])
+    content = row['content'].strip()
+    # Ignore a completed reasoning block; an unfinished one is not a plan.
+    if '</think>' in content: content = content.split('</think>', 1)[1]
+    start = content.find('{')
+    if start < 0: raise ValueError('No JSON object')
+    content = content[start:]
+    decoder = json.JSONDecoder()
+    try: return decoder.raw_decode(content)[0]
+    except json.JSONDecodeError as original:
+        stack = []; quoted = escaped = False
+        for i, char in enumerate(content):
+            if quoted:
+                if escaped: escaped = False
+                elif char == '\\': escaped = True
+                elif char == '"': quoted = False
+            elif char == '"': quoted = True
+            elif char in '{[': stack.append('}' if char == '{' else ']')
+            elif char in '}]':
+                if not stack or stack.pop() != char: raise original
+        if not quoted and stack:
+            try: return json.loads(content.rstrip()+''.join(reversed(stack)))
+            except json.JSONDecodeError: pass
+        raise original
+
 
 def required_nullable_schema(schema):
     """Keep enums/references intact while requiring every declared object property."""
@@ -62,6 +94,34 @@ def repair_spec(raw):
             return [clean(item, node['items'], path+f'[{i}]') for i,item in enumerate(value)]
         return deepcopy(value)
     output = clean(raw, schema, 'spec')
+    if not isinstance(output, dict): raise ValueError('QuerySpec must be an object')
+    for key in ('filters','entities'):
+        items = []
+        for item in output.get(key) or []:
+            if item.get('dim') in ('period','shop'):
+                changes.append('spec.'+key+':drop_context_dim'); continue
+            old = item.get('dim'); item['dim'] = DIM_ALIASES.get(old, old)
+            if item['dim'] != old: changes.append('spec.'+key+':dim_alias')
+            if key == 'filters':
+                op = item.get('op','eq')
+                vals = item.get('values')
+                if op not in ('in','not_in') and vals is not None:
+                    if len(vals) != 1: raise ValueError('Scalar filter requires one value')
+                    item['value'] = vals[0]; item.pop('values',None)
+                    changes.append('spec.filters:scalar_value')
+                value = item.get('values') if item.get('values') is not None else item.get('value')
+                if op in ('in','not_in') and (not isinstance(value,list) or any(isinstance(v,(dict,list)) for v in value)):
+                    raise ValueError('Membership filter requires scalar values')
+                if op not in ('in','not_in') and isinstance(value,(dict,list)):
+                    raise ValueError('Comparison filter requires a scalar')
+                if item['dim'].startswith('is_'):
+                    def boolean(v):
+                        return {'true':True,'false':False}.get(v.casefold(),v) if isinstance(v,str) else v
+                    if 'value' in item: item['value'] = boolean(item['value'])
+                    if item.get('values') is not None: item['values'] = [boolean(v) for v in item['values']]
+            items.append(item)
+        output[key] = items
+    output['group_by'] = [DIM_ALIASES.get(d,d) for d in output.get('group_by') or []]
     from .measures import REGISTRY
     measure = REGISTRY.get(output.get('measure'))
     # Use registry shape only when the model omitted the output contract.
@@ -85,6 +145,6 @@ def repair_spec(raw):
 
 def parse_sample(row):
     # Raw content retains omitted defaults; old stored errors must be revalidated.
-    raw = json.loads(row['content']) if row.get('content') else row['spec']
+    raw = sample_json(row)
     repaired, changes = repair_spec(raw)
     return QuerySpec.model_validate(repaired), changes

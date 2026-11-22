@@ -139,16 +139,16 @@ class Round0Tests(unittest.TestCase):
     def test_unanswerable_needs_independent_evidence_or_calibration(self):
         self.assertIsInstance(self.run_spec('unanswerable'),Abstain)
         result=self.run_spec('unanswerable',params={'capability_measure':'cogs'})
-        self.assertEqual(result.type,'unanswerable')
+        self.assertEqual(result.type,'abstain')  # No full source profile proving absence.
         result=self.run_spec('unanswerable',params={'capability_measure':'revenue'})
         self.assertEqual(result.type,'abstain')
         sample=dict(result={'type':'abstain'},unanswerable_vote={'type':'unanswerable'},
                     llm_unanswerable=True,spec_valid=True)
         record=vote([sample],1)
         self.assertEqual(decide(record)['type'],'abstain')
-        self.assertEqual(decide(record,{'allow_llm_unanswerable':True})['type'],'unanswerable')
+        self.assertEqual(decide(record,{'allow_llm_unanswerable':True})['type'],'abstain')
         sample['capability_failed']=True
-        self.assertEqual(decide(vote([sample],1))['type'],'unanswerable')
+        self.assertEqual(decide(vote([sample],1))['type'],'abstain')
 
     def test_percent_consistency_and_prompt_patterns(self):
         self.assertIsInstance(self.run_spec('revenue',output={'type':'percent'}),Abstain)

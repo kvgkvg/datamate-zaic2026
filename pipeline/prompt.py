@@ -190,7 +190,8 @@ def available_dims(summary):
     aliases = {'product': ('product_id','product_name','product'),
                'customer': ('customer_id','customer_name','customer'),
                'staff': ('staff_id','staff_name'), 'staff_id': ('staff_id','staff_name')}
-    return sorted(fields | {dim for dim, sources in aliases.items() if fields.intersection(sources)})
+    return sorted(fields | {'day','month','week','hour'} |
+                  {dim for dim, sources in aliases.items() if fields.intersection(sources)})
 
 
 def request_schema(summary):
@@ -211,11 +212,19 @@ def build_messages(question, shop, rulebook, retriever=None, summary=None):
     catalog = '\n'.join(f'{name}: {REGISTRY[name].description_vi}' for name in available_measures(summary))
     catalog += '\nCHIỀU: '+', '.join(available_dims(summary))
     system = ('Chỉ xuất một JSON QuerySpec hợp lệ, không tính đáp án, không viết mã. '
-              'CHỈ dùng measure="unanswerable" nếu câu hỏi cần khái niệm ngoài danh mục hoặc '
-              'thông tin shop không ghi; nếu không, chọn số đo gần nhất. Engine kiểm tra lại khả năng dữ liệu. '
+              'CHỈ dùng measure="unanswerable" khi kỳ hoàn toàn ngoài dữ liệu hoặc profile cho thấy '
+              'khái niệm không được ghi trong bất cứ nguồn nào. Lỗi engine/chiều chưa hỗ trợ không là thiếu thông tin. '
               'Nếu thiếu dữ liệu cho số đo đã biết, ghi params.capability_measure để engine kiểm chứng; reason không là bằng chứng. '
+              'Với giới tính/địa chỉ/nhân viên, ghi params.capability_concept=gender/address/staff_id để kiểm tra profile. '
               'Khi unanswerable: period={"kind":"all_data"}, params={"reason":"lý do"}. '
               'Giữ tên/mã từ câu hỏi; entities dùng cho tên cần engine phân giải. '
+              '“ngày/tháng/tuần/giờ/mặt hàng/khách/nhân viên/nhà cung cấp nào ... nhất” -> '
+              'group_by=day/month/week/hour/product/customer/staff_id/supplier, rank k=1, '
+              'order desc cho cao/nhiều nhất, asc cho thấp/ít nhất; output date/date_month/string hoặc number cho giờ. '
+              '“top N / N ... nhiều nhất” -> rank k=N, output list (table nếu hỏi kèm giá trị). '
+              '“trung bình mỗi đơn / giá trị trung bình một đơn” -> avg_order_value. '
+              '“chiếm/đóng góp bao nhiêu % doanh thu” của nhóm hàng/sản phẩm -> revenue + '
+              'filter + share_of_total; customer_group_share chỉ cho nhóm khách. '
               'MẪU SO SÁNH (quy tắc chung): “Doanh thu tăng/giảm bao nhiêu %” -> '
               'measure=revenue, compare_op=pct_change, output.type=percent; '
               '“Số đơn chênh lệch/hơn kém bao nhiêu” -> measure=order_count, compare_op=diff; '

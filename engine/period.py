@@ -77,7 +77,7 @@ class Period:
 
     def check_coverage(self, data_start, data_end):
         if self.end < data_start or self.start > data_end:
-            raise Unanswerable('Kỳ hoàn toàn ngoài khoảng dữ liệu')
+            raise Unanswerable('Kỳ hoàn toàn ngoài khoảng dữ liệu', 'period_outside_data')
         return self
 
 

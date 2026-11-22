@@ -34,10 +34,17 @@ def load_shop(canon_dir, shop_id, profile_dir=None, as_of=None):
     path = Path(profile_dir)/f'{shop_id}.json' if profile_dir else None
     if path and path.exists():
         profile = json.loads(path.read_text())
+        shop.metadata['profile'] = profile
         shop.metadata['confidence'] = profile.get('confidence',{})
         dates = profile.get('date_range',{})
         shop.data_start = day(dates.get('first')) or shop.data_start
         shop.data_end = day(dates.get('last')) or shop.data_end
+        inventory = Path(profile_dir).parent/'inventory'/f'{shop_id}.json'
+        if inventory.is_file():
+            from scripts.inventory import load_inventory
+            from canon.headers import restore_stock_dates
+            count = restore_stock_dates(shop.tables, load_inventory(inventory).get('readme',''), shop.data_end)
+            if count: shop.metadata['derivations']['stock.as_of=documented_last_data_day'] = count
     # TASK 03 retains colon in logical other-table names; expose engine's other_* names too.
     for role in list(shop.tables):
         if role.startswith('other:'): shop.tables.setdefault('other_'+role[6:],shop.tables[role])
@@ -88,6 +95,7 @@ def execute_shop(task, *, shop=None):
             shop.as_of = day(questions[row['question_id']]['as_of_date'])
             answer = execute(shop,spec,calendar_path=calendar)
             result['result'] = answer.to_dict()
+            if not isinstance(answer, Result): result['reason_code'] = answer.reason_code
             result['capability_failed'] = (spec.measure == 'unanswerable' and answer.type == 'unanswerable') if not isinstance(answer, Result) else False
             result['measure_kind'] = REGISTRY[spec.measure].output_kind if spec.measure in REGISTRY else 'unanswerable'
             result['profile_confidence'],result['used_fields'] = used_confidence(shop,spec)
@@ -96,10 +104,14 @@ def execute_shop(task, *, shop=None):
                 result['entity_confidence'] = min((e['score']/100 for e in answer.evidence['entities']), default=1)
             elif answer.type == 'abstain':
                 if spec.measure == 'unanswerable':
-                    result['unanswerable_vote'] = {'type':'unanswerable', 'reason':spec.params.get('reason','LLM vote')}
+                    result['error'] = f'{type(answer).__name__}: {answer}'
                 else: result['error'] = f'{type(answer).__name__}: {answer}'
         except Exception as exc:
-            result.update(result={'type':'abstain'},error=f'{type(exc).__name__}: {exc}')
+            code = ('ambiguous_entity' if isinstance(exc,Ambiguous) else
+                    'shop_load_error' if load_error else
+                    'invalid_spec' if not result['spec_valid'] else 'engine_exception')
+            result.update(result={'type':'abstain','reason_code':code},reason_code=code,
+                          error=f'{type(exc).__name__}: {exc}')
         output.append(result)
     return output
 
@@ -156,7 +168,7 @@ async def generate(folder, questions, rulebook, canon_dir, profile_dir, bank, n,
             for mode,count in [('reference',1),('sample',n-1)]:
                 if not count: continue
                 requests.append(dict(id=json.dumps([q['id'],model,mode]), question_id=q['id'], source=model,
-                                     messages=messages, n=count,temperature=.6 if THINKING else .7,max_tokens=max_tokens,
+                                     messages=messages, n=count,temperature=.6 if THINKING else .7,max_tokens=max_tokens if THINKING else max(1024,max_tokens),
                                      extra={'top_p':.95 if THINKING else .8, 'top_k':20, 'chat_template_kwargs':{'enable_thinking':THINKING},
                                             'structured_outputs':{'json':request_schema(summary)}}))
         del shop

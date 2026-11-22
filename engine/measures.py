@@ -89,7 +89,7 @@ def orders(s, p, f=(), all_status=False):
     return select(rows, of)
 
 
-@measure('Doanh thu thành tiền dòng, gồm phí phục vụ; bỏ huỷ và trả.', ('orders', 'lines'))
+@measure('Doanh thu/tiền bán thành tiền dòng, gồm phí phục vụ; bỏ huỷ và trả. Nhóm hàng chiếm/đóng góp %: share_of_total với filter.', ('orders', 'lines'))
 def revenue(s, p, f=(), **kw):
     from .vector import fast
     return fast('revenue',s,p,f)
@@ -113,7 +113,7 @@ def returned_order_count(s, p, f=(), **kw): return sum(r['status'] == 'returned'
 def cancel_rate(s, p, f=(), **kw): return 100*divide(cancelled_order_count(s,p,f),len(orders(s,p,f,True)))
 
 
-@measure('Doanh thu chia số đơn; làm tròn nửa lên đồng.', ('orders','lines'), 'money', 'average')
+@measure('Trung bình mỗi đơn/giá trị trung bình một đơn: doanh thu chia số đơn; làm tròn nửa lên đồng.', ('orders','lines'), 'money', 'average')
 def avg_order_value(s,p,f=(),**kw): return rounded(divide(revenue(s,p,f), order_count(s,p,f)))
 
 
@@ -250,19 +250,23 @@ def stock_rows(s,p,f=()):
     ledger=s.tables.get('stock_ledger')
     if not snapshots and ledger is None: raise Unanswerable('Thiếu bảng tồn kho')
     keys={r.get('product') for r in snapshots+(ledger or [])}
-    candidates=select([dict(s.product(k),product=k) for k in keys],f)
+    # Snapshots may use recorded names while the catalogue uses product IDs.
+    def product_key(k):
+        product = s.product(k)
+        return product.get('product_id') or k
+    candidates=select([dict(s.product(k),product=product_key(k)) for k in keys],f)
     result=[]
     for product in candidates:
         key=product['product']; anchors=[]; changes=[]
         for r in snapshots:
-            if r.get('product')!=key: continue
+            if product_key(r.get('product'))!=key: continue
             if r.get('as_of') is None: _missing('stock.as_of')
             d=day(r['as_of'])
             if d<=cutoff and (ledger is not None or d==cutoff):
                 if r.get('qty_base') is None: _missing('stock.qty_base')
                 anchors.append((datetime.combine(d,time.max),r['qty_base']))
         for r in ledger or []:
-            if r.get('product')!=key: continue
+            if product_key(r.get('product'))!=key: continue
             if r.get('ts') is None: _missing('stock_ledger.ts')
             ts=datetime.fromisoformat(str(r['ts']))
             if ts.date()>cutoff: continue
@@ -396,8 +400,13 @@ def size_revenue(s,p,f=(),size='M',**kw):
     return total([r for r in sales(s,p,f) if (r.get('product_name') or '').rstrip().casefold().endswith(f'({size.casefold()})')],'line_amount')
 
 
-@measure('Số đợt theo ngày giao, gồm đơn sau đó trả.', ('deliveries.delivery_date',),'count','count')
-def delivery_batches(s,p,f=(),**kw): return len(select(s.dated('deliveries','delivery_date',p),f))
+@measure('Số đợt giao/chuyến giao: mỗi đợt mỗi đơn, gộp các dòng hàng; theo ngày giao, gồm đơn sau đó trả.', ('deliveries.delivery_date',),'count','count')
+def delivery_batches(s,p,f=(),**kw):
+    rows = select(s.dated('deliveries','delivery_date',p),f)
+    # A batch can have several product lines. Every batch of every order counts.
+    if any(r.get('order_id') is None or r.get('batch_no') is None for r in rows):
+        raise Unanswerable('Thiếu khóa đợt giao order_id/batch_no')
+    return len({(r['order_id'],r['batch_no']) for r in rows})
 
 
 @measure('Doanh thu theo giờ tạo đơn trong ca.', ('orders.order_ts','lines'))

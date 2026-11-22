@@ -81,7 +81,8 @@ def isolated_shop(task, timeout=20, load_timeout=180, *, worker_target=None):
                 error = error or str(answer) or 'Question worker failed'
                 answer = dict(id=row['id'], question_id=row['question_id'], source=row['source'],
                               spec_valid=False, entity_confidence=0, profile_confidence=0,
-                              measure_kind='unknown', result={'type':'abstain'}, error=error)
+                              measure_kind='unknown', result={'type':'abstain'}, error=error,
+                              reason_code='timeout' if 'timeout' in error.lower() else 'worker_error')
                 stop(); process = connection = None
             yield answer
     finally:

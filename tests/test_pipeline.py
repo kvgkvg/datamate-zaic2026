@@ -121,7 +121,7 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(all(r['type']=='abstain' for r in read(folder/'pred_train.jsonl')))
         self.assertTrue(all(not r['spec_valid'] for r in read(folder/'exec.jsonl')))
         a = dict(result={'type':'number','answer':1},spec_valid=True,source='model-a')
-        b = dict(result={'type':'unanswerable','reason':'missing'},spec_valid=True,source='model-b')
+        b = dict(result={'type':'unanswerable','reason':'missing','reason_code':'info_not_recorded'},spec_valid=True,source='model-b')
         self.assertEqual(vote([a,b])['candidate']['type'],'abstain')
         winner = vote([b,b,a],expected=6)
         self.assertEqual(winner['candidate']['type'],'unanswerable')

@@ -102,6 +102,11 @@ def main():
         write(args.output_dir/f'{safe}.jsonl', rows)
     write(args.output_dir/'results.jsonl', outputs)
     (args.output_dir/'counts.json').write_text(json.dumps(counts, indent=2)+'\n')
+    reasons = {kind: dict(Counter(row['execution'].get('reason_code') or
+                    row['execution']['result'].get('reason_code') or 'legacy_untyped'
+                    for row in outputs if row['execution']['result']['type']==kind))
+               for kind in ('abstain','unanswerable')}
+    (args.output_dir/'reason_codes.json').write_text(json.dumps(reasons,indent=2)+'\n')
     lines = []
     for dimension, groups in counts.items():
         lines += ['', dimension, '| Group | Correct | Wrong | Abstain |', '|---|---:|---:|---:|']
@@ -109,6 +114,9 @@ def main():
             lines.append(f'| {name} | {values["correct"]} | {values["wrong"]} | {values["abstain"]} |')
     total = {key: sum(r[key] for r in counts['measure'].values()) for key in ('correct','wrong','abstain')}
     lines += ['', f'Total: {total}; PA={(total["correct"]-total["wrong"])/len(outputs):.6f}']
+    summary = dict(samples=len(outputs),**total,PA=(total['correct']-total['wrong'])/len(outputs),reason_codes=reasons)
+    (args.output_dir/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
+    lines += ['', 'Reason codes: '+json.dumps(reasons,ensure_ascii=False)]
     repairs = Counter(change for row in outputs for change in row['execution'].get('repairs', []))
     ranges = {row['question']['business_id']:row['execution']['data_range'] for row in outputs
               if row['execution'].get('data_range')}

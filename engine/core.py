@@ -58,6 +58,14 @@ def restore_sales(tables):
             restored.extend(lines)
     if groups: tables['lines'] = restored
     for line in restored:
+        if line.get('line_amount') is None:
+            order = orders.get(line.get('order_id'), {})
+            if line.get('qty') is not None and line.get('unit_price') is not None:
+                line['line_amount'] = line['qty'] * line['unit_price'] - (line.get('line_discount') or 0)
+                line.setdefault('derivations', []).append('line_amount=qty*unit_price-line_discount')
+            elif counts[line.get('order_id')] == 1 and order.get('goods_total') is not None:
+                line['line_amount'] = order['goods_total']
+                line.setdefault('derivations', []).append('line_amount=single_order.goods_total')
         # Canonical order-only ledgers have one synthetic non-goods line.
         # goods_total is the recorded merchandise subtotal, never payable_total
         # (which can contain order discounts, tax and shipping).
@@ -117,6 +125,16 @@ class Shop:
         for row in self.tables.get('payments', []):
             self.payments_by_order.setdefault(row.get('order_id'), []).append(row)
         self.order_map = {r['order_id']: r for r in self.tables.get('orders', [])}
+        from collections import Counter
+        derivations = Counter()
+        for line in self.tables.get('lines', []):
+            if line.get('qty_base') is None and line.get('qty') is not None:
+                try:
+                    line['qty_base'] = line['qty'] * self.factor(line.get('product_id') or line.get('product_name'), line.get('unit'))
+                    line.setdefault('derivations', []).append('qty_base=qty*factor_to_base')
+                except Unanswerable: pass
+            derivations.update(line.get('derivations', []))
+        self.metadata['derivations'] = dict(derivations)
 
     @classmethod
     def load(cls, canon_dir, as_of=None):
@@ -188,7 +206,8 @@ class Shop:
                 raise Unanswerable('Thiếu giờ tạo đơn')
             if d <= self.as_of and period.contains(d, hour):
                 if r.get('status') is None: raise Unanswerable('Thiếu orders.status')
-                r = dict(r, customer=self.customer_key(r))
+                from .vector import time_dimensions
+                r = time_dimensions(dict(r, customer=self.customer_key(r)))
                 if r['customer'] is None: r['customer_group'] = None
                 result.append(r)
         return result
@@ -212,6 +231,7 @@ class Shop:
             if r.get('qty_base') is None and r.get('qty') is not None:
                 try:
                     r['qty_base'] = r['qty'] * self.factor(r['product'], r.get('unit'))
+                    r['derivations'] = [*r.get('derivations', []), 'qty_base=qty*factor_to_base']
                 except Unanswerable:
                     r['qty_base'] = None  # Revenue does not require quantity conversion.
             result.append(r)

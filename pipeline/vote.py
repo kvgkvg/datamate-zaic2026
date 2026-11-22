@@ -15,8 +15,10 @@ def vote(samples, expected=None):
     expected = max(expected or len(samples), len(samples), 1)
     clusters = []
     for original in samples:
-        row = dict(original, result=original.get('unanswerable_vote', original['result']))
+        row = dict(original)
         answer = row['result']
+        if answer['type'] == 'unanswerable' and answer.get('reason_code') not in ('period_outside_data','info_not_recorded'):
+            continue
         if row.get('error') or answer['type'] == 'abstain': continue
         for cluster in clusters:
             if equivalent(answer, cluster[0]['result']):
@@ -42,6 +44,8 @@ def vote(samples, expected=None):
 def decide(record, calibration=None):
     calibration = calibration or {}
     candidate, features = record['candidate'], record['features']
+    if candidate['type'] == 'unanswerable' and candidate.get('reason_code') not in ('period_outside_data','info_not_recorded'):
+        return {'type':'abstain'}
     threshold = calibration.get('thresholds',{}).get(candidate['type'],calibration.get('default_threshold',2/3))
     if features['tied'] or candidate['type']=='abstain' or features['vote_share'] < threshold:
         return {'type':'abstain'}

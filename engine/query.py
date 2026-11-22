@@ -98,7 +98,14 @@ class EntityResolver:
             for r in s.tables.get('orders',[]): add(r.get('staff_id') or r.get('staff_name'),r.get('staff_name'))
         elif dim=='supplier':
             for r in s.tables.get('purchases',[]): add(r.get('supplier'),r.get('supplier'))
-        else: raise Unanswerable(f'Chiều không hỗ trợ phân giải: {dim}')
+        else:
+            # Literal recorded categories (boolean flags, channel, units, etc.)
+            # need no fuzzy name model, but must exist in the source catalogue.
+            for rows in s.tables.values():
+                for r in rows:
+                    value = r.get(dim)
+                    if isinstance(value,(str,bool,int,float)): add(value,value)
+            if not choices: raise Abstain(f'Chiều không hỗ trợ phân giải: {dim}', 'unsupported_dimension')
         needle=folded(text)
         return sorted([Candidate(k,name,max(100.0 if needle==folded(a) else WRatio(needle,folded(a)) for a in aliases))
                        for k,(name,aliases) in choices.items()],key=lambda c:(-c.score,c.code))
@@ -162,6 +169,13 @@ def execute(shop, spec, *, calendar_path=None):
             spec, _ = repair_spec(spec)
             q = QuerySpec.model_validate(spec)
         else: q = spec
+        from .capabilities import unrecorded_concept
+        needed = [f.dim for f in q.filters]+q.group_by+[e.dim for e in q.entities]
+        if isinstance(q.params.get('capability_concept'),str): needed.append(q.params['capability_concept'])
+        probe = q.params.get('capability_measure') if q.measure == 'unanswerable' else q.measure
+        if probe in REGISTRY: needed += list(REGISTRY[probe].required_capabilities)
+        absent = unrecorded_concept(shop, needed)
+        if absent: return Unanswerable('Khái niệm không được ghi: '+absent, 'info_not_recorded')
         if q.measure == 'unanswerable':
             # The model's reason is not evidence. Only an explicit supported
             # capability probe can independently establish missing data.
@@ -169,9 +183,9 @@ def execute(shop, spec, *, calendar_path=None):
             if probe in REGISTRY:
                 from .capabilities import missing_capabilities
                 missing = missing_capabilities(shop, probe)
-                if missing: return Unanswerable('Thiếu khả năng: '+', '.join(missing))
-            return Abstain('LLM unanswerable chưa được kiểm chứng')
-        if q.measure not in REGISTRY: raise Unanswerable(f'Số đo chưa định nghĩa: {q.measure}')
+                if missing: return Abstain('Thiếu khả năng chưa chứng minh thiếu nguồn: '+', '.join(missing), 'engine_gap')
+            return Abstain('LLM unanswerable chưa được kiểm chứng', 'unverified_unanswerable')
+        if q.measure not in REGISTRY: raise Abstain(f'Số đo chưa định nghĩa: {q.measure}', 'unsupported_measure')
         if q.output.type == 'percent' and not q.compare_op and REGISTRY[q.measure].output_kind != 'percent':
             raise Abstain('Phần trăm thiếu phép so sánh hoặc tỉ trọng')
         p=resolve(q.period,shop.as_of,shop.data_start,shop.data_end,calendar_path)
@@ -203,7 +217,22 @@ def execute(shop, spec, *, calendar_path=None):
         for mention in mentions:
             candidate=EntityResolver(shop).resolve(mention.dim,mention.text)
             dim={'ingredient':'active_ingredient','staff':'staff_id','product_name':'product'}.get(mention.dim,mention.dim)
-            filters.append(Filter(dim=dim,value=candidate.code)); resolved.append(candidate.__dict__)
+            value = {'true':True,'false':False}.get(candidate.code.casefold(),candidate.code) if dim.startswith('is_') else candidate.code
+            filters.append(Filter(dim=dim,value=value)); resolved.append(candidate.__dict__)
+        # Resolve names in filters as well as entities. Otherwise a raw name
+        # AND its resolved code produce an empty result for the same product.
+        named_dims = {'product','product_id','customer','customer_id','staff_id','category','active_ingredient'}
+        for f in filters:
+            if f.dim not in named_dims: continue
+            def canonical(value):
+                if not isinstance(value,str): raise Abstain('Giá trị thực thể phải là chuỗi', 'invalid_spec')
+                candidate = EntityResolver(shop).resolve(f.dim,value)
+                resolved.append(candidate.__dict__)
+                return candidate.code
+            if f.op in ('eq','ne'):
+                f.value = canonical(f.value)
+            elif f.op in ('in','not_in'):
+                f.values = [canonical(v) for v in (f.values if f.values is not None else f.value)]
         kind=REGISTRY[q.measure].output_kind
         collection_measure = REGISTRY[q.measure].default_aggregation == 'list' and kind == 'name'
         grouped_cache = {}
@@ -272,7 +301,7 @@ def execute(shop, spec, *, calendar_path=None):
             elif q.output.type=='boolean': value=bool(entries)
             else:
                 if len(entries)!=1: raise Abstain('Cần kiểu danh sách hoặc bảng cho nhiều nhóm')
-                value=format_value(entries[0][1],q.output.type,value_kind)
+                value=format_value(labels(entries[0])[0] if q.group_by == ['hour'] else entries[0][1],q.output.type,value_kind)
         else:
             value=compute(filters)
             if q.threshold:
@@ -304,7 +333,8 @@ def execute(shop, spec, *, calendar_path=None):
             raise Abstain('Kết quả không phải một số')
         if q.output.type=='list' and not isinstance(value,list): raise Abstain('Kết quả không phải danh sách')
         return Result(value,q.output.type,{'measure':q.measure,'period':{'start':p.start.isoformat(),'end':p.end.isoformat()},
-                                           'as_of':shop.as_of.isoformat(),'entities':resolved,'filters':[f.model_dump() for f in filters]})
+                                           'as_of':shop.as_of.isoformat(),'entities':resolved,'filters':[f.model_dump() for f in filters],
+                                           'derivations':shop.metadata.get('derivations',{})})
     except (Unanswerable,Abstain) as error: return error
 
 

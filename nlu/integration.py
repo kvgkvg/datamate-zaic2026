@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from rapidfuzz.fuzz import partial_ratio, ratio
 from engine.query import Filter, QuerySpec
 from engine.period import PeriodSpec
-from engine.repair import repair_spec
+from engine.repair import repair_spec, sample_json
 from engine.errors import Ambiguous
 from .normalize import normalize, fold
 from .temporal import tag
@@ -17,8 +17,9 @@ def parse_question_sample(row, question):
     Only temporal/output fields are adapted here. The complete QuerySpec is
     validated normally afterwards; unrelated invalid model fields still fail.
     """
-    raw = json.loads(row['content']) if row.get('content') else row['spec']
+    raw = sample_json(row)
     cleaned, repairs = repair_spec(raw)
+    repairs += phrase_repairs(cleaned, question['question'])
     def period(value):
         try: return PeriodSpec.model_validate(value) if value is not None else None
         except ValueError: return value
@@ -36,6 +37,52 @@ def parse_question_sample(row, question):
     output['type'] = adapter.output.type
     cleaned['output'] = output
     return QuerySpec.model_validate(cleaned), repairs, changes
+
+
+def phrase_repairs(spec, question):
+    """Rulebook wording only; no shop IDs, answers, or example entities."""
+    text = fold(normalize(question)); changes = []
+    output = spec.setdefault('output', {'type':'number'})
+    if re.search(r'trung binh (?:moi|mot) don|gia tri trung binh (?:cua )?(?:mot|moi) don', text):
+        spec.update(measure='avg_order_value', compare_op=None, compare_period=None)
+        output['type'] = 'number'; changes.append('phrase:avg_order_value')
+    if re.search(r'(?:chiem|dong gop).*?(?:%|phan tram)', text) and re.search(r'doanh thu|dthu|revenue',text):
+        if re.search(r'nhom khach',text): spec['measure'] = 'customer_group_share'
+        elif re.search(r'nhom|loai|mat hang|san pham|hang|thuoc',text):
+            spec.update(measure='revenue', compare_op='share_of_total', compare_period=None)
+        output['type'] = 'percent'; changes.append('phrase:revenue_share')
+    dims = [('ngay','day','date'),('thang','month','date_month'),('tuan','week','date'),
+            ('gio','hour','number'),('mat hang|san pham|mon','product','string'),
+            ('khach(?: hang)?','customer','string'),('nhan vien','staff_id','string'),
+            ('nha cung cap','supplier','string')]
+    extrema = re.search(r'\b(?:cao|nhieu|lon|thap|it|nho|som|muon) nhat\b',text)
+    if extrema:
+        for pattern,dim,type_ in dims:
+            if re.search(r'\b(?:'+pattern+r') nao\b',text):
+                spec['group_by'] = [dim]
+                spec['rank'] = dict(order='asc' if re.search(r'thap|it|nho|som',extrema[0]) else 'desc', k=1)
+                output['type'] = type_; changes.append('phrase:extreme_'+dim); break
+    top = re.search(r'\btop\s+(\d+)\b',text) or re.search(r'\b(\d+)\s+(?:mat hang|san pham|mon|khach(?: hang)?|nhan vien|nha cung cap)\b.*?nhieu nhat',text)
+    if top:
+        for pattern,dim,_ in reversed(dims[4:]):
+            if re.search(r'\b(?:'+pattern+r')\b',text): spec['group_by'] = [dim]; break
+        spec['rank'] = dict(order='desc',k=int(top[1]))
+        output['type'] = 'table' if re.search(r'kem|cung|bao gom|va.*(?:doanh thu|so luong)',text) else 'list'
+        changes.append('phrase:top_k')
+    if output.get('type') in ('date','date_month') and not spec.get('group_by'):
+        # Measures that already return a date retain their own semantics.
+        from engine.measures import REGISTRY
+        measure = REGISTRY.get(spec.get('measure'))
+        if measure and measure.output_kind != 'date':
+            spec['group_by'] = ['month' if output['type']=='date_month' else 'day']
+            spec['rank'] = dict(order='desc', k=1)
+            changes.append('phrase:date_rank')
+    # A ranked named measure becomes its underlying reduction for grouping.
+    if spec.get('group_by'):
+        spec['measure'] = {'busiest_day':'revenue','most_popular_item':'qty_sold_base',
+                           'staff_best_seller':'revenue','big_spender':'revenue',
+                           'loyal_customer':'order_count'}.get(spec.get('measure'),spec.get('measure'))
+    return changes
 
 
 def temporal_overrides(spec, question, matches=None):

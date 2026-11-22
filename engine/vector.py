@@ -6,6 +6,16 @@ Unusual measures retain the reference implementation in measures.py.
 import pandas as pd
 from .errors import Unanswerable
 
+
+def time_dimensions(row):
+    from .core import day
+    from datetime import datetime, timedelta
+    d = day(row.get('order_date'))
+    if d is not None:
+        row.update(day=d, month=d.replace(day=1), week=d-timedelta(days=d.weekday()))
+    if row.get('order_ts') is not None: row['hour'] = datetime.fromisoformat(str(row['order_ts'])).hour
+    return row
+
 UNSUPPORTED = object()
 SUMS = {'revenue': 'line_amount', 'payment_method_revenue': 'line_amount',
         'channel_revenue': 'line_amount', 'customer_group_revenue': 'line_amount',
@@ -18,7 +28,7 @@ def frame(shop, source):
     if source not in cache:
         orders = []
         for raw in shop.require('orders', 'order_date'):
-            r = dict(raw, customer=shop.customer_key(raw))
+            r = time_dimensions(dict(raw, customer=shop.customer_key(raw)))
             if r['customer'] is None: r['customer_group'] = None
             orders.append(r)
         rows = orders
@@ -37,7 +47,9 @@ def frame(shop, source):
                 r.update(product=product, product_name=line.get('product_name') or p.get('name'),
                          is_goods=not bool(line.get('is_non_goods')))
                 if r.get('qty_base') is None and r.get('qty') is not None:
-                    try: r['qty_base'] = r['qty'] * shop.factor(product, r.get('unit'))
+                    try:
+                        r['qty_base'] = r['qty'] * shop.factor(product, r.get('unit'))
+                        r['derivations'] = [*r.get('derivations', []), 'qty_base=qty*factor_to_base']
                     except Unanswerable: r['qty_base'] = None
                 rows.append(r)
         df = pd.DataFrame(rows)

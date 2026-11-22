@@ -2,6 +2,7 @@
 from collections import defaultdict
 from datetime import date, datetime
 import re
+from .attributes import key
 
 # Only sale/order contexts use these aliases. Never substitute a delivery or
 # payment date for the date of an order.
@@ -24,6 +25,19 @@ def recorded_day(row):
 
 
 def restore_order_dates(tables):
+    # Require an undated synthetic row, aggregate label, and no item qty/price.
+    lines = defaultdict(list)
+    for row in tables.get('lines', []): lines[row.get('order_id')].append(row)
+    excluded = set()
+    for row in tables.get('orders', []):
+        group = lines.get(row.get('order_id'), [])
+        if (not recorded_day(row) and '::row:' in str(row.get('order_id')) and group and
+                all(not recorded_day(r) and re.match(r'^(tongngay|tongthang|tongcong|congngay|congthang|subtotal|grandtotal)', key(r.get('product_name')))
+                    and all(r.get(f) is None for f in ('product_id','qty','unit_price')) for r in group)):
+            excluded.add(row['order_id'])
+    if excluded:
+        for role in ('orders','lines'):
+            tables[role] = [r for r in tables.get(role, []) if r.get('order_id') not in excluded]
     dates = defaultdict(set)
     for role in ('orders', 'lines'):
         for row in tables.get(role, []):
@@ -33,3 +47,14 @@ def restore_order_dates(tables):
         candidates = dates[row['order_id']]
         if row.get('order_date') is None and len(candidates) == 1:
             row['order_date'] = next(iter(candidates))
+
+
+def restore_stock_dates(tables, readme, data_end):
+    """An undated snapshot needs an explicit documented cutoff, never today."""
+    if data_end is None or 'toncuoingaycuoicodulieu' not in key(readme): return 0
+    restored = 0
+    for row in tables.get('stock', []):
+        if row.get('as_of') is None:
+            row['as_of'] = data_end
+            restored += 1
+    return restored
