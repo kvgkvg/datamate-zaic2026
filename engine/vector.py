@@ -30,6 +30,10 @@ def frame(shop, source):
                 product = line.get('product_id') or line.get('product_name')
                 p = shop.product(product)
                 r = {**p, **order_map[line['order_id']], **{k:v for k,v in line.items() if v is not None}}
+                # Header status/date/time apply to the entire order. A completed
+                # line cannot turn a partially returned order back into a sale.
+                for field in ('status', 'order_date', 'order_ts'):
+                    r[field] = order_map[line['order_id']].get(field)
                 r.update(product=product, product_name=line.get('product_name') or p.get('name'),
                          is_goods=not bool(line.get('is_non_goods')))
                 if r.get('qty_base') is None and r.get('qty') is not None:

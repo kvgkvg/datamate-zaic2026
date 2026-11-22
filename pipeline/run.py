@@ -16,6 +16,8 @@ from scripts.common import ROOT, DATA_ROOT
 from .common import read, write, append, repair
 from .prompt import Retriever, summarize, build_messages, request_schema
 from .vote import vote, decide
+from nlu.integration import parse_question_sample, entity_overrides
+from engine.errors import Ambiguous
 
 
 def progress(folder, stage, completed, total, started):
@@ -69,7 +71,14 @@ def execute_shop(task, *, shop=None):
                       spec_valid=False, entity_confidence=0, profile_confidence=0.5, measure_kind='unknown')
         try:
             if load_error: raise RuntimeError(load_error)
-            spec, repairs = parse_sample(row)
+            result['data_range'] = dict(start=str(shop.data_start),end=str(shop.data_end))
+            question = questions[row['question_id']]
+            spec, repairs, result['nlu_changes'] = parse_question_sample(row, question)
+            try:
+                result['entity_filter_additions'] = entity_overrides(spec, question['question'], shop)
+            except Ambiguous:
+                result['entity_filter_ambiguity'] = True
+                raise
             result['repairs'] = repairs
             result['repair_count'] = len(repairs)
             result['spec'] = spec.model_dump(mode='json')

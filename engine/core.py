@@ -27,12 +27,53 @@ def records(table):
     return [r.model_dump() if hasattr(r, 'model_dump') else dict(r) for r in table]
 
 
+def restore_sales(tables):
+    """Honor explicit return evidence and order-only service ledger amounts."""
+    orders = {r['order_id']: r for r in tables.get('orders', [])}
+    counts = {}
+    groups = {}
+    for line in tables.get('lines', []):
+        key = line.get('order_id')
+        counts[key] = counts.get(key, 0)+1
+        groups.setdefault(key, []).append(line)
+        order = orders.get(key)
+        if order is not None and order.get('status') != 'cancelled' and (
+                line.get('status') == 'returned' or (line.get('qty') or 0) < 0 or
+                (line.get('returned_qty') or 0) > 0):
+            order['status'] = 'returned'
+    restored = []
+    for key, lines in groups.items():
+        order = orders.get(key, {})
+        # An order-only export can retain repeated header/footer records as
+        # synthetic lines. The recorded order subtotal belongs to one order,
+        # never to each repeated header. Real item/service lines keep their
+        # amounts and quantities untouched.
+        if order.get('goods_total') is not None and all(
+                r.get('is_non_goods') and r.get('line_amount') is None and
+                r.get('goods_total') is not None and
+                all(r.get(k) is None for k in ('product_id','product_name','qty','unit_price'))
+                for r in lines):
+            restored.append(dict(lines[0],line_amount=order['goods_total']))
+        else:
+            restored.extend(lines)
+    if groups: tables['lines'] = restored
+    for line in restored:
+        # Canonical order-only ledgers have one synthetic non-goods line.
+        # goods_total is the recorded merchandise subtotal, never payable_total
+        # (which can contain order discounts, tax and shipping).
+        if (counts[line.get('order_id')] == 1 and line.get('is_non_goods') and
+                line.get('line_amount') is None and line.get('goods_total') is not None and
+                all(line.get(k) is None for k in ('product_id','product_name','qty','unit_price'))):
+            line['line_amount'] = line['goods_total']
+
+
 class Shop:
     def __init__(self, tables, as_of=None, *, data_start=None, data_end=None, metadata=None):
         self.tables = {k: records(v) for k, v in tables.items()}
         self.metadata = metadata or {}
         from canon.headers import restore_order_dates
         restore_order_dates(self.tables)
+        restore_sales(self.tables)
         dates = []
         for rows in self.tables.values():
             for r in rows:
@@ -163,6 +204,8 @@ class Shop:
             if line.get('order_id') not in orders: continue
             p = self.product(line.get('product_id') or line.get('product_name'))
             r = {**p, **orders[line['order_id']], **{k:v for k,v in line.items() if v is not None}}
+            for field in ('status', 'order_date', 'order_ts'):
+                r[field] = orders[line['order_id']].get(field)
             r['product'] = line.get('product_id') or line.get('product_name')
             r['product_name'] = line.get('product_name') or p.get('name')
             r['is_goods'] = not bool(line.get('is_non_goods'))

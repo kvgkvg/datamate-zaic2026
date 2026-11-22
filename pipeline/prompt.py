@@ -8,6 +8,8 @@ from datetime import date
 from functools import lru_cache
 from engine import QuerySpec
 from engine.measures import REGISTRY
+from nlu.normalize import normalize
+from nlu.temporal import tag
 
 
 def strip_accents(text):
@@ -228,7 +230,10 @@ def build_messages(question, shop, rulebook, retriever=None, summary=None):
     examples = retriever.retrieve(question['question'], k=6, exclude_id=question['id']) if retriever else []
     examples = [dict(question=e['question'], as_of=e['as_of'], spec=e['spec']) for e in examples]
     user = dict(as_of=as_of, weekday=date.fromisoformat(as_of).strftime('%A'),
-                question=question['question'], shop=render_summary(summary), exemplars=examples)
+                question=question['question'], normalized_question=normalize(question['question']),
+                **{'Kỳ nhận diện': [m.to_dict(as_of, data_start=shop.data_start, data_end=shop.data_end)
+                                    for m in tag(question['question'],as_of)]},
+                shop=render_summary(summary), exemplars=examples)
     messages = [dict(role='system',content=system), dict(role='user',content=compact(user))]
     size = sum(len(m['content']) for m in messages)
     assert size <= PROMPT_BUDGET, f'Prompt budget exceeded: {size} > {PROMPT_BUDGET} chars'

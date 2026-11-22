@@ -13,6 +13,50 @@ from pipeline.common import read, write, evaluator
 from pipeline.execution import isolated_shop
 
 
+def temporal_stats(questions, samples, ranges=None):
+    """Coverage over train questions; resolved agreement over stored LLM specs.
+
+    Only questions, model periods and canonical date metadata enter this audit.
+    Reference answers are used separately by the replay evaluator.
+    """
+    from datetime import date
+    from engine.period import PeriodSpec, resolve
+    from engine.repair import repair_spec
+    from nlu.temporal import tag
+    matched = {qid: [m for m in tag(q['question'],q['as_of_date']) if m.role=='main']
+               for qid,q in questions.items()}
+    covered = sum(bool(mm) for mm in matched.values())
+    unique = sum(len(mm)==1 and mm[0].confidence>=.9 for mm in matched.values())
+    comparable = agree = invalid = 0
+    for sample in samples:
+        qid = sample['question_id']
+        mm = matched[qid]
+        if len(mm)!=1 or mm[0].confidence<.9: continue
+        q = questions[qid]
+        try:
+            raw = json.loads(sample['content']) if sample.get('content') else sample['spec']
+            raw, _ = repair_spec(raw)
+            llm = PeriodSpec.model_validate(raw['period'])
+            bounds = (ranges or {}).get(q['business_id'],{})
+            start = date.fromisoformat(bounds['start']) if bounds.get('start') not in (None,'None') else None
+            end = date.fromisoformat(bounds['end']) if bounds.get('end') not in (None,'None') else None
+            def signature(spec):
+                p = resolve(spec,q['as_of_date'],start,end,DATA_ROOT/'train/calendar.csv')
+                return p.start,p.end,p.hours,p.weekday
+            same = signature(llm)==signature(mm[0].period)
+        except Exception:
+            invalid += 1
+            continue
+        comparable += 1
+        agree += same
+    return dict(train_questions=len(questions),main_matched=covered,
+                coverage_pct=round(100*covered/max(1,len(questions)),2),
+                unique_high_confidence_main=unique,comparable_samples=comparable,
+                agreement=agree,disagreement=comparable-agree,
+                agreement_pct=round(100*agree/max(1,comparable),2),
+                invalid_or_unresolvable_llm_period=invalid)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run', type=Path, required=True)
@@ -66,9 +110,17 @@ def main():
     total = {key: sum(r[key] for r in counts['measure'].values()) for key in ('correct','wrong','abstain')}
     lines += ['', f'Total: {total}; PA={(total["correct"]-total["wrong"])/len(outputs):.6f}']
     repairs = Counter(change for row in outputs for change in row['execution'].get('repairs', []))
+    ranges = {row['question']['business_id']:row['execution']['data_range'] for row in outputs
+              if row['execution'].get('data_range')}
+    nlu = temporal_stats(questions, [row for rows in grouped.values() for row in rows], ranges)
+    nlu['overrides'] = dict(Counter(change for row in outputs for change in row['execution'].get('nlu_changes', [])))
+    nlu['entity_filter_additions'] = dict(Counter(change for row in outputs for change in row['execution'].get('entity_filter_additions', [])))
+    nlu['entity_ambiguity_abstentions'] = sum(row['execution'].get('entity_filter_ambiguity',False) for row in outputs)
+    (args.output_dir/'temporal.json').write_text(json.dumps(nlu,indent=2)+'\n')
     timeouts = sum('timeout' in row['execution'].get('error','').lower() for row in outputs)
     lines += ['', f'Shops: {len(grouped)}; specs: {len(outputs)}; timeouts: {timeouts}',
               f'Repaired samples: {sum(bool(row["execution"].get("repairs")) for row in outputs)}; repair actions: {sum(repairs.values())}']
+    lines += ['', 'Temporal audit: '+json.dumps(nlu,ensure_ascii=False)]
     (args.output_dir/'repairs.json').write_text(json.dumps(repairs,indent=2)+'\n')
     report = '\n'.join(lines)+'\n'
     (args.output_dir/'report.md').write_text(report)
