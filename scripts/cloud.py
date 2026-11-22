@@ -10,6 +10,13 @@ Env: MARIMO_TOKEN (required), MARIMO_URL (default: the molab sandbox).
 """
 import base64, io, json, os, sys, tarfile, time, urllib.request, uuid
 
+_envfile = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env")
+if os.path.exists(_envfile):  # local, gitignored: MARIMO_URL / MARIMO_TOKEN / GH_TOKEN
+    for _l in open(_envfile):
+        if "=" in _l and not _l.startswith("#"):
+            _k, _v = _l.strip().split("=", 1)
+            os.environ.setdefault(_k, _v)
+
 URL = os.environ.get("MARIMO_URL", "https://sb-c93916b2375eeef3.sb.molab.run/").rstrip("/")
 TOKEN = os.environ.get("MARIMO_TOKEN", "")
 H = {"Authorization": f"Bearer {TOKEN}", "User-Agent": "curl/8.9.1", "Accept": "*/*"}
