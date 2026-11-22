@@ -156,8 +156,8 @@ async def generate(folder, questions, rulebook, canon_dir, profile_dir, bank, n,
             for mode,count in [('reference',1),('sample',n-1)]:
                 if not count: continue
                 requests.append(dict(id=json.dumps([q['id'],model,mode]), question_id=q['id'], source=model,
-                                     messages=messages, n=count,temperature=.6,max_tokens=max_tokens,
-                                     extra={'top_p':.95, 'top_k':20, 'chat_template_kwargs':{'enable_thinking':True},
+                                     messages=messages, n=count,temperature=.6 if THINKING else .7,max_tokens=max_tokens,
+                                     extra={'top_p':.95 if THINKING else .8, 'top_k':20, 'chat_template_kwargs':{'enable_thinking':THINKING},
                                             'structured_outputs':{'json':request_schema(summary)}}))
         del shop
         progress(folder,'prepare',index+1,len(grouped),started)
@@ -187,9 +187,15 @@ async def generate(folder, questions, rulebook, canon_dir, profile_dir, bank, n,
     if state['failed']: raise RuntimeError('Generation failures remain retryable; rerun the same command')
 
 
+THINKING = True
+
+
 def run(split='train', stage='all', n=6, run_dir=None, data_root=DATA_ROOT, canon_dir=None,
         profile_dir=None, bank=None, calibration=None, model='qwen3-14b', workers=4,
-        concurrency=32, max_tokens=3072, base_url='http://localhost:8000/v1', complete=None):
+        concurrency=32, max_tokens=3072, base_url='http://localhost:8000/v1', complete=None,
+        thinking='on', limit=None):
+    global THINKING
+    THINKING = thinking == 'on'
     if n<1 or workers<1 or concurrency<1: raise ValueError('n, workers, concurrency must be positive')
     data_root = Path(data_root)
     folder = Path(run_dir or ROOT/f'artifacts/runs/pipeline_{split}'); folder.mkdir(parents=True,exist_ok=True)
@@ -198,6 +204,10 @@ def run(split='train', stage='all', n=6, run_dir=None, data_root=DATA_ROOT, cano
     bank = Path(bank or ROOT/'artifacts/exemplars/bank.jsonl')
     source = data_root/('train' if split=='train' else 'public_test')
     questions = {q['id']:q for q in read(source/'questions.jsonl')}
+    if limit:  # deterministic subset by id hash (for experiments)
+        import hashlib
+        keep = sorted(questions, key=lambda i: hashlib.md5(i.encode()).hexdigest())[:int(limit)]
+        questions = {i: questions[i] for i in keep}
     if not questions: raise ValueError('No questions')
     rulebook = (source/'rulebook.md').read_text(encoding='utf-8-sig')
     # Bind resumable artifacts to their inputs; calibration alone may change at vote time.
@@ -243,6 +253,8 @@ def main():
     parser.add_argument('--workers',type=int,default=4)
     parser.add_argument('--concurrency',type=int,default=32)
     parser.add_argument('--max-tokens',type=int,default=3072)
+    parser.add_argument('--thinking',choices=['on','off'],default='on')
+    parser.add_argument('--limit',type=int,default=None)
     args = vars(parser.parse_args())
     if args['data_root'] is None: args['data_root'] = DATA_ROOT
     run(**args)
