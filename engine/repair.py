@@ -57,9 +57,46 @@ def required_nullable_schema(schema):
     return schema
 
 
+def canonicalize_multi(raw):
+    """Let the declared answer format own multi-value semantics, before cleaning."""
+    changes = []
+    def visit(plan, path):
+        if not isinstance(plan, dict): return deepcopy(plan)
+        plan = deepcopy(plan)
+        outputs, series = plan.get('outputs'), plan.get('series')
+        if outputs is not None and series is not None:
+            use_series = isinstance(series, dict) and series.get('unit') and series.get('count')
+            loser = 'outputs' if use_series else 'series'
+            plan[loser] = None
+            changes.append(path+'.'+loser+':prefer_series' if use_series else path+'.series:prefer_outputs')
+            outputs, series = plan.get('outputs'), plan.get('series')
+        if isinstance(outputs, list):
+            outputs = [visit(child, path+f'.outputs[{i}]') for i, child in enumerate(outputs)]
+            plan['outputs'] = outputs
+        # Tables require named columns and object rows (rulebook §9), not a
+        # sequence of independent scalar answers.
+        if (plan.get('output') or {}).get('type', 'number') != 'list':
+            if isinstance(outputs, list) and len(outputs) == 1 and isinstance(outputs[0], dict):
+                for key, value in outputs[0].items():
+                    if key not in ('output', 'outputs', 'series') and plan.get(key) in (None, '', [], {}):
+                        plan[key] = deepcopy(value)
+                        changes.append(path+'.'+key+':from_single_output')
+            for key in ('outputs', 'series'):
+                if plan.get(key) is not None:
+                    plan[key] = None
+                    changes.append(path+'.'+key+':scalar_output')
+        elif isinstance(outputs, list):
+            for child in outputs:
+                if isinstance(child, dict) and ((child.get('output') or {}).get('type', 'number') in ('list', 'table')
+                        or any(child.get(k) for k in ('compare_op', 'compare_to', 'group_by', 'rank', 'threshold'))):
+                    raise ValueError('Multi-value plans require scalar children')
+        return plan
+    return visit(raw, 'spec'), changes
+
+
 def repair_spec(raw):
     schema = QuerySpec.model_json_schema()
-    changes = []
+    raw, changes = canonicalize_multi(raw)
     def clean(value, node, path):
         if '$ref' in node: node = schema['$defs'][node['$ref'].split('/')[-1]]
         if 'anyOf' in node:

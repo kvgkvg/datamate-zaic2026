@@ -88,7 +88,7 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual(c['extra']['top_p'], .95)
                 self.assertEqual(c['extra']['top_k'], 20)
                 self.assertTrue(c['extra']['chat_template_kwargs']['enable_thinking'])
-                self.assertEqual(c['max_tokens'], 3072)
+                self.assertEqual(c['max_tokens'], 2048)
                 self.assertIn('structured_outputs',c['extra'])
                 self.assertIn('FORMAT_RULES',c['messages'][0]['content'])
                 self.assertIn('COFFEE_ONLY',c['messages'][0]['content'])

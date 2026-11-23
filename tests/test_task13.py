@@ -51,16 +51,18 @@ class Task13Tests(unittest.TestCase):
         self.assertIsInstance(result,Unanswerable)
 
     def test_ordered_outputs_and_series(self):
-        result = self.run_plan(outputs=[{'measure':'revenue','filters':[{'dim':'payment_method','value':'cod'}]},
+        def list_plan(**kw):
+            return self.run_plan(**({'output':{'type':'list'}} | kw))
+        result = list_plan(outputs=[{'measure':'revenue','filters':[{'dim':'payment_method','value':'cod'}]},
                                        {'measure':'revenue','filters':[{'dim':'payment_method','value':'cash'}]}])
         self.assertEqual(result.to_dict(), {'type':'list','answer':[90,180]})
-        result = self.run_plan(series={'measure':'revenue','unit':'month','count':2,'end':'2024-03-31'})
+        result = list_plan(series={'measure':'revenue','unit':'month','count':2,'end':'2024-03-31'})
         self.assertEqual(result.value,[90,550])
-        result = self.run_plan(series={'measure':'revenue','unit':'month','count':2,'end':'2024-03-31','order':'desc'})
+        result = list_plan(series={'measure':'revenue','unit':'month','count':2,'end':'2024-03-31','order':'desc'})
         self.assertEqual(result.value,[550,90])
-        result = self.run_plan(measure='stock_in_big_units',filters=[{'dim':'product','value':'A'}], output={'type':'list'})
+        result = list_plan(measure='stock_in_big_units',filters=[{'dim':'product','value':'A'}], output={'type':'list'})
         self.assertEqual(result.value,[1,23])
-        self.assertIsInstance(self.run_plan(outputs=[{'measure':'revenue'}],series={'measure':'revenue','unit':'day','count':1,'end':'2024-03-01'}),Abstain)
+        self.assertEqual(list_plan(outputs=[{'measure':'revenue'}],series={'measure':'revenue','unit':'day','count':1,'end':'2024-03-01'}).value, [100])
 
     def test_expiry_dedup_before_k_and_ties(self):
         result = self.run_plan(measure='expiring_lots',params={'n':20},rank={'k':2},output={'type':'list'})

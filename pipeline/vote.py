@@ -29,6 +29,7 @@ def vote(samples, expected=None):
     tied = len(clusters)>1 and len(clusters[0]) == len(clusters[1])
     features = dict(derived_dependency=any(s.get('evidence',{}).get('derived_dependency',False) for s in winner), vote_share=len(winner)/expected, distinct_answers=len(clusters),
                     executor_errors=sum(bool(s.get('error')) for s in samples),
+                    repair_count=sum(s.get('repair_count',0) for s in winner),
                     spec_validity=sum(bool(s.get('spec_valid')) for s in samples)/expected,
                     capability_failed=all(s.get('capability_failed',False) for s in winner) if winner else False,
                     llm_unanswerable=any(s.get('llm_unanswerable',s.get('measure_kind') == 'unanswerable') for s in winner),

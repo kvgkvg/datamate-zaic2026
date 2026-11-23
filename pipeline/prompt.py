@@ -216,6 +216,9 @@ def build_messages(question, shop, rulebook, retriever=None, summary=None):
     catalog = '\n'.join(f'{name}: {REGISTRY[name].description_vi}' for name in available_measures(summary))
     catalog += '\nCHIỀU: '+', '.join(available_dims(summary))
     system = ('Chỉ xuất một JSON QuerySpec hợp lệ, không tính đáp án, không viết mã. '
+              'Xuất JSON compact trên một dòng, không thụt lề hay khoảng trắng ngoài chuỗi. '
+              'outputs và series phải là null trừ khi đáp án là list gồm nhiều giá trị; '
+              'với number/percent/date/string/boolean/table luôn đặt outputs=null, series=null. '
               'CHỈ dùng measure="unanswerable" khi kỳ hoàn toàn ngoài dữ liệu hoặc profile cho thấy '
               'khái niệm không được ghi trong bất cứ nguồn nào. Lỗi engine/chiều chưa hỗ trợ không là thiếu thông tin. '
               'Nếu thiếu dữ liệu cho số đo đã biết, ghi params.capability_measure để engine kiểm chứng; reason không là bằng chứng. '

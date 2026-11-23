@@ -20,6 +20,17 @@ def parse_question_sample(row, question):
     raw = sample_json(row)
     cleaned, repairs = repair_spec(raw)
     repairs += phrase_repairs(cleaned, question['question'])
+    cleaned, more_repairs = repair_spec(cleaned)
+    repairs += more_repairs
+    # Reuse the temporal comparison-family cues; a structured baseline alone
+    # is insufficient evidence that the question asks for a comparison.
+    plain = fold(normalize(question['question']))
+    cue = comparison_cue(plain)
+    if cleaned.get('compare_to') and not cleaned.get('compare_op') and cue:
+        op = {'percent':'pct_change', 'number':'diff'}.get((cleaned.get('output') or {}).get('type'))
+        if op:
+            cleaned['compare_op'] = op
+            repairs.append('spec.compare_op:comparison_family_'+op)
     def period(value):
         try: return PeriodSpec.model_validate(value) if value is not None else None
         except ValueError: return value
@@ -40,7 +51,6 @@ def parse_question_sample(row, question):
     if cleaned.get('outputs') is not None or cleaned.get('series') is not None:
         cleaned['group_by'] = []
         cleaned['rank'] = None
-        adapter.output.type = 'list'
     cleaned['compare_op'] = adapter.compare_op
     output['type'] = adapter.output.type
     cleaned['output'] = output
@@ -100,6 +110,10 @@ def phrase_repairs(spec, question):
     return changes
 
 
+def comparison_cue(plain):
+    return re.search(r'\bso voi\b|\bso\s+(?:ky|thang|tuan|hom|ca|truoc tet)', plain)
+
+
 def temporal_overrides(spec, question, matches=None):
     text = normalize(question['question'])
     matches = tag(text, question['as_of_date']) if matches is None else matches
@@ -118,7 +132,7 @@ def temporal_overrides(spec, question, matches=None):
                 setattr(spec,field,rows[0].period)
                 changes.append(field)
     plain = fold(text)
-    cue = re.search(r'\bso voi\b|\bso\s+(?:ky|thang|tuan|hom|ca|truoc tet)',plain)
+    cue = comparison_cue(plain)
     if cue and not spec.compare_op and spec.output.type=='percent':
         if re.search(r'%|phan tram',plain): spec.compare_op='pct_change'
         elif re.search(r'chenh|(?:hon|kem).*bao nhieu',plain): spec.compare_op='diff'

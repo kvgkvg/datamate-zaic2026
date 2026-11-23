@@ -154,7 +154,7 @@ def vote_stage(folder, questions, split, n, calibration=None):
 
 
 async def generate(folder, questions, rulebook, canon_dir, profile_dir, bank, n, model,
-                   concurrency=32, max_tokens=3072, base_url='http://localhost:8000/v1', complete=None):
+                   concurrency=32, max_tokens=2048, base_url='http://localhost:8000/v1', complete=None):
     requests = []
     summaries = []
     bank_rows = read(bank)
@@ -213,7 +213,7 @@ LEAVE_SHOP_OUT = False
 
 def run(split='train', stage='all', n=6, run_dir=None, data_root=DATA_ROOT, canon_dir=None,
         profile_dir=None, bank=None, calibration=None, model='qwen3-14b', workers=4,
-        concurrency=32, max_tokens=3072, base_url='http://localhost:8000/v1', complete=None,
+        concurrency=32, max_tokens=2048, base_url='http://localhost:8000/v1', complete=None,
         thinking='on', limit=None, leave_shop_out=False):
     global THINKING, LEAVE_SHOP_OUT
     THINKING = thinking == 'on'
@@ -277,7 +277,7 @@ def main():
     parser.add_argument('--base-url',default='http://localhost:8000/v1')
     parser.add_argument('--workers',type=int,default=4)
     parser.add_argument('--concurrency',type=int,default=32)
-    parser.add_argument('--max-tokens',type=int,default=3072)
+    parser.add_argument('--max-tokens',type=int,default=2048)
     parser.add_argument('--thinking',choices=['on','off'],default='on')
     parser.add_argument('--limit',type=int,default=None)
     parser.add_argument('--leave-shop-out',action='store_true',help='retrieve exemplars only from other shops (honest train estimates)')

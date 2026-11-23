@@ -77,14 +77,14 @@ class QuerySpec(BaseModel):
     period: PeriodSpec
     compare_period: PeriodSpec | None = None
     compare_to: CompareTo | None = None
-    outputs: list[ValueOutput] | None = Field(None, min_length=1, max_length=366)
-    series: Series | None = None
     compare_op: Literal['diff','pct_change','ratio','share_of_total'] | None = None
     filters: list[Filter] = Field(default_factory=list)
     group_by: list[str] = Field(default_factory=list)
     rank: Rank | None = None
     threshold: Threshold | None = None
     output: Output = Field(default_factory=Output)
+    outputs: list[ValueOutput] | None = Field(None, min_length=1, max_length=366)
+    series: Series | None = None
     entities: list[EntityMention] = Field(default_factory=list)
     params: dict[str,Any] = Field(default_factory=dict)
 
@@ -262,9 +262,12 @@ def _group_source(shop,period,spec):
 def execute(shop, spec, *, calendar_path=None):
     """Return a Result or a typed failure; entity resolver itself raises Ambiguous."""
     try:
+        repairs = []
+        if isinstance(spec, QuerySpec) and (spec.outputs is not None or spec.series is not None):
+            spec = spec.model_dump(mode='json')
         if isinstance(spec, dict):
             from .repair import repair_spec
-            spec, _ = repair_spec(spec)
+            spec, repairs = repair_spec(spec)
             q = QuerySpec.model_validate(spec)
         else: q = spec
         if q.compare_to and q.compare_op not in ('diff','pct_change','ratio'):
@@ -303,6 +306,7 @@ def execute(shop, spec, *, calendar_path=None):
                 if not isinstance(result, Result): return result
                 children.append(result)
             return Result([r.value for r in children], 'list', {
+                'repairs': repairs,
                 'entities': [e for r in children for e in r.evidence.get('entities', [])],
                 'derived_dependency': any(r.evidence.get('derived_dependency') for r in children),
                 'outputs': [r.evidence for r in children]})
@@ -495,7 +499,7 @@ def execute(shop, spec, *, calendar_path=None):
             raise Abstain('Kết quả không phải một số')
         if q.output.type=='list' and not isinstance(value,list): raise Abstain('Kết quả không phải danh sách')
         from .comparison import derived_dependency
-        return Result(value,q.output.type,{'derived_dependency':derived_dependency(shop,q), 'compare_period': {'start':cp.start.isoformat(),'end':cp.end.isoformat()} if cp else None, 'measure':q.measure,'period':{'start':p.start.isoformat(),'end':p.end.isoformat()},
+        return Result(value,q.output.type,{'repairs':repairs, 'derived_dependency':derived_dependency(shop,q), 'compare_period': {'start':cp.start.isoformat(),'end':cp.end.isoformat()} if cp else None, 'measure':q.measure,'period':{'start':p.start.isoformat(),'end':p.end.isoformat()},
                                            'entity_mentions_dropped':dropped,'as_of':shop.as_of.isoformat(),'entities':resolved,'filters':[f.model_dump() for f in filters],
                                            'derivations':shop.metadata.get('derivations',{})})
     except (Unanswerable,Abstain) as error: return error
