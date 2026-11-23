@@ -40,6 +40,10 @@ def parse_money_column(values, decimal='auto', scale=1):
         raw = bare(value)
         # Explicit k/tr values carry their own unit, independent of README units.
         if re.search(r'(?:k|tr|triệu|nghìn|ngàn)', raw, re.I): return number(raw)
+        # A decimal fraction with 1/2 digits is unambiguous even when most
+        # cells in this export use thousands grouping (e.g. 35000.0).
+        if re.fullmatch(r'[+-]?\d+[.,]\d{1,2}', raw) or ('.' in raw and ',' in raw):
+            return number(raw) * scale if number(raw) is not None else None
         if decision in ('group_dot','group_comma'):
             raw = raw.replace('.' if decision == 'group_dot' else ',', '')
             if decision == 'group_dot': raw = raw.replace(',', '.')

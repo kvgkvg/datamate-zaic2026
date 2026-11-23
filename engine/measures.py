@@ -305,7 +305,14 @@ def stock_in_big_units(s,p,f=(),unit=None,**kw):
     rows=stock_rows(s,p,f)
     if len(rows)!=1: raise Unanswerable('Cần chọn một mặt hàng')
     r=rows[0]
-    factors=[x['factor_to_base'] for x in s.tables['unit_conversions'] if x.get('product') in (r['product'],r.get('name')) and (unit is None or x.get('unit')==unit)]
+    units = {x.get('unit') for x in s.tables['unit_conversions'] if x.get('unit') is not None}
+    factors = []
+    for candidate in units if unit is None else [unit]:
+        try:
+            factor = s.factor(r['product'],candidate)
+        except Unanswerable:
+            continue
+        if factor > 1: factors.append(factor)
     if not factors: raise Unanswerable('Thiếu đơn vị lớn')
     factor=max(factors); qty=r['qty_base']
     return [int(qty//factor),qty%factor]

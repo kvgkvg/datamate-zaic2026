@@ -222,6 +222,7 @@ class Shop:
         if identity(unit) == identity(p.get('base_unit')): return 1
         keys = {identity(product), identity(p.get('name')), identity(p.get('product_id'))} - {''}
         values = set().union(*(self._factors.get((key, identity(unit)), set()) for key in keys))
+        if not values: values = self._factors.get((identity(p.get('category')), identity(unit)), set())
         if not values: values = self._factors.get(('*', identity(unit)), set())
         if values:
             if len(values) == 1 and next(iter(values)) is not None and next(iter(values)) > 0:

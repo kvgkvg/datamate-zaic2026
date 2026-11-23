@@ -26,6 +26,13 @@ def threshold_key(row, model='type'):
         key += '|derived=' + str(bool(row['features'].get('derived_dependency', False)))
     if model == 'type_provenance_entity':
         key += '|entity=' + ('exact' if row['features'].get('entity_confidence', 0) >= 1 else 'fuzzy')
+    if model == 'type_quality':
+        f = row['features']
+        key += '|qty=' + str(f.get('qty_base_missing_ratio',0) > .1)
+        key += '|parse=' + str(f.get('parse_failure_ratio',0) > 0)
+        key += '|warnings=' + str(f.get('warning_count',0) > 0)
+    if model == 'type_dependency':
+        key += '|dependency=' + str(bool(row['features'].get('dependency_quality_failed',False)))
     return key
 
 
@@ -54,7 +61,7 @@ def calibrate(run_dir, data_root=DATA_ROOT, out=None):
     shops = sorted({questions[r['id']]['business_id'] for r in rows})
     if len(shops) < 2: raise ValueError('Group calibration needs at least two shops')
     candidates = {}
-    for model in ('type', 'type_provenance', 'type_provenance_entity'):
+    for model in ('type', 'type_provenance', 'type_provenance_entity', 'type_quality', 'type_dependency'):
         oof, folds = [], {}
         for shop in shops:
             train = [r for r in rows if questions[r['id']]['business_id'] != shop]

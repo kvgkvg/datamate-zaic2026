@@ -92,6 +92,8 @@ def execute_shop(task, *, shop=None):
             result['repair_count'] = len(repairs)
             result['spec'] = spec.model_dump(mode='json')
             if spec.measure != 'unanswerable' and spec.measure not in REGISTRY: raise ValueError('Unknown measure')
+            from .quality import measure_quality
+            result['quality'] = measure_quality(shop, spec)
             result['spec_valid'] = True
             result['llm_unanswerable'] = spec.measure == 'unanswerable'
             shop.as_of = day(questions[row['question_id']]['as_of_date'])

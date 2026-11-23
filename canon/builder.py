@@ -178,6 +178,16 @@ def _mapped(profile, table, frames, metrics, money_scale=1):
         # target survives as an extra column (rulebook-agnostic, no shop-specific logic).
         for column in [c for c in columns if c not in frame.columns]:
             del columns[column]; demoted.append((column, 'not in source'))
+        # An empty optional barcode must not displace a populated product code.
+        # Resolve only the unambiguous one-populated-column case.
+        for target in {h.field for h in columns.values()} - {'extra'}:
+            duplicates = [c for c,h in columns.items() if h.field == target]
+            populated = [c for c in duplicates if frame[c].map(present).any()]
+            if len(duplicates) > 1 and len(populated) == 1:
+                for c in duplicates:
+                    if c != populated[0]:
+                        columns[c] = columns[c].model_copy(update={'field':'extra'})
+                        demoted.append((c, target + ' (empty duplicate)'))
         seen = set()
         for column, hint in list(columns.items()):
             field = hint.field
@@ -270,6 +280,17 @@ def _mapped(profile, table, frames, metrics, money_scale=1):
             if target == 'order_date' and 'order_ts' not in targets:
                 timed = values.map(lambda v: bool(re.search(r'[ T]\d{1,2}:\d{2}', str(v or ''))))
                 out['order_ts'] = parsed.where(timed)
+        if 'order_ts' in raw_out and 'order_ts' in out and 'order_date' in out:
+            # A separate clock column needs its recorded sale date; never use today.
+            clocks = raw_out['order_ts'].astype('string')
+            timed = clocks.str.fullmatch(r'\d{1,2}:\d{2}(?::\d{2})?', na=False)
+            for idx in out.index[timed & out['order_ts'].isna() & out['order_date'].notna()]:
+                try:
+                    clock = str(clocks.at[idx])
+                    parsed_clock = datetime.strptime(clock, '%H:%M:%S' if clock.count(':') == 2 else '%H:%M').time()
+                    out.at[idx,'order_ts'] = pd.Timestamp(datetime.combine(out.at[idx,'order_date'].date(), parsed_clock))
+                except ValueError:
+                    pass
         if table.role in ('sales', 'lines', 'orders') and 'order_id' not in out:
             # Source plus physical row position survives concat and deduplication.
             # A mapped ordinal/ticket can explicitly group repeated rows.
@@ -285,7 +306,7 @@ def _mapped(profile, table, frames, metrics, money_scale=1):
                 for c, v in row.items()) >= 2, axis=1)
             blank = frame.apply(lambda row: not any(present(v) for v in row), axis=1)
             def summary(row):
-                labels = list(row.values)
+                labels = list(row.values) + list(frame.loc[row.name].values)
                 return (any(re.match(r'^(?:tong(?:ngay|thang|cong|ket)?|congngay|congthang|subtotal|grandtotal)(?:\d|$)',
                                      slug(str(v or '')).replace('_', '')) for v in labels)
                         and not any(present(row.get(c)) for c in ('product_id', 'qty', 'unit_price')))
@@ -337,10 +358,17 @@ def _mapped(profile, table, frames, metrics, money_scale=1):
                                     subtotal_rows=int(totals.sum()), annotation_rows=int(annotations.sum())))
             out = out.loc[keep].copy()
             raw_out = raw_out.loc[keep].copy()
+        for metric in metrics:
+            if metric.get('table') == table.name and metric.get('source') == source.name and 'field' in metric:
+                field = metric['field']
+                if field in out and field in raw_out:
+                    nonempty = raw_out[field].map(present)
+                    metric['retained_total'] = int(nonempty.sum())
+                    metric['retained_failed'] = int((nonempty & ~out[field].map(present)).sum())
         fill_down = list(rule.fill_down) if rule else []
         if table.role in ('sales', 'lines') and 'order_id' in out and 'order_id' not in fill_down:
             fill_down.append('order_id')
-        if fill_down:
+        if fill_down and table.role in ('orders', 'sales', 'lines'):
             # A new nonblank order id is an absolute boundary, including reused ids later.
             if 'order_id' not in out:
                 raise ValueError('fill_down requires order_id')
@@ -429,6 +457,40 @@ def _key(value):
     return re.sub(r'\s+', ' ', unicodedata.normalize('NFC', str(value)).strip().casefold()) if present(value) else None
 
 
+def _repair_product_key(profile, tables):
+    """Choose among declared product keys using unique foreign-key coverage."""
+    if 'products' not in tables or 'lines' not in tables or 'product_id' not in tables['lines']:
+        return []
+    products = tables['products']
+    if 'product_id' not in products or not len(products): return []
+    references = set(tables['lines']['product_id'].map(_key).dropna())
+    if not references: return []
+    candidates = set()
+    for table in profile.tables:
+        if table.role != 'products' or table.name not in profile.mappings: continue
+        columns = profile.mappings[table.name].columns
+        names = extra_names(sorted({c for cols in columns.values() for c in cols}))
+        for cols in columns.values():
+            keys = [c for c,h in cols.items() if h.field == 'product_id']
+            if len(keys)>1: candidates.update(names[c] for c in keys)
+    current = len(references & set(products['product_id'].map(_key).dropna()))
+    choices = []
+    for field in sorted(candidates & set(products)):
+        values = products[field].map(_key)
+        if values.notna().all() and values.is_unique:
+            choices.append((len(references & set(values)),field))
+    if not choices: return []
+    best = max(score for score,_ in choices)
+    winners = [field for score,field in choices if score==best]
+    if best<=current or len(winners)!=1: return []
+    field = winners[0]
+    if 'x_original_product_id' in products: return []
+    products['x_original_product_id'] = products['product_id']
+    products['product_id'] = products[field]
+    return [dict(source='line_product_references',field='product_id',column=field,
+                 matched_before=current,matched_after=best,references=len(references))]
+
+
 def _enrich(tables, role, master_role, foreign_id, foreign_name, master_id, master_name, fields):
     if role not in tables or master_role not in tables:
         return
@@ -486,7 +548,7 @@ def _conversion_factors(profile, tables, warnings=None):
     candidates = {}
     for priority, r in records:
         key = (_key(r.get('product')), _key(r.get('unit')))
-        factor = number(r.get('factor_to_base'))
+        factor = number(r.get('source_factor', r.get('factor_to_base')))
         if None in key or factor is None or factor <= 0:
             warnings.append(dict(kind='unit_conversion', message=f'Invalid unit conversion: {key}'))
             continue
@@ -551,6 +613,9 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame], *, readme=""
     """Return tables and measured diagnostics; no source-specific heuristics."""
     if not isinstance(profile, Profile):
         profile = Profile.model_validate(profile)
+    original_profile = profile
+    from .repair import repair_profile
+    profile, profile_repairs = repair_profile(profile, readme)
     profile.extra_columns = {}
     metrics, tables, logical_frames, warnings = [], {}, {}, []
     for table in profile.tables:
@@ -628,9 +693,10 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame], *, readme=""
     repaired_amounts = repair_order_amounts(tables)
     from .derive import derive_line_amounts
     amount_provenance = derive_line_amounts(tables['lines'], tables['orders']) if 'lines' in tables else {}
+    profile_repairs.extend(_repair_product_key(profile, tables))
     for role, id_field, name_field in [('lines', 'product_id', 'product_name')]:
         _enrich(tables, role, 'products', id_field, name_field, 'product_id', 'name',
-                dict(product_id='product_id', product_name='name', base_unit='base_unit'))
+                dict(product_id='product_id', product_name='name', base_unit='base_unit', category='category'))
     if 'lines' in tables:
         lines = tables['lines']
         matched = lines.get('_join_products', pd.Series(False, index=lines.index))
@@ -652,6 +718,12 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame], *, readme=""
                      if (_key(c.product), _key(c.unit)) not in keys]
         if additions:
             tables['unit_conversions'] = pd.concat([existing, pd.DataFrame(additions)], ignore_index=True)
+    if 'unit_conversions' in tables:
+        conversions = tables['unit_conversions'].copy()
+        conversions['source_factor'] = conversions['factor_to_base']
+        conversions['factor_to_base'] = [factors.get((_key(r.get('product')), _key(r.get('unit'))))
+                                         for r in conversions.to_dict('records')]
+        tables['unit_conversions'] = conversions
     defined_units = {(_key(r.get('product')), _key(r.get('unit'))) for r in conversion_records}
     if 'lines' in tables:
         lines = tables['lines']
@@ -666,7 +738,7 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame], *, readme=""
             unit = _key(row.get('unit'))
             if unit and unit == _key(row.get('base_unit')):
                 return qty
-            product_keys = [row.get('product_id'), row.get('product_name'), '*']
+            product_keys = [row.get('product_id'), row.get('product_name'), row.get('category'), '*']
             for product in product_keys:
                 for candidate in [unit, re.split(r'\s+\d', unit)[0] if unit else None]:
                     factor = factors.get((_key(product), candidate))
@@ -755,7 +827,7 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame], *, readme=""
             extras = [c for c in frame if c.startswith('x_')]
             frame['extra'] = [{c: r[c] for c in extras if present(r[c])} for r in frame.to_dict('records')]
         # Builder-only join flags and source lineage stay in diagnostics, not user tables.
-    diagnostics = dict(derivations=amount_provenance if 'lines' in tables else {},
+    diagnostics = dict(profile_repairs=profile_repairs, derivations=amount_provenance if 'lines' in tables else {},
                        repaired_detail_headers=detail_headers if 'orders' in tables and 'detail_headers' in locals() else 0,
                        embedded_totals=[m['embedded_total'] for m in metrics if 'embedded_total' in m],
                        status_layers=tables['orders']['_status_layer'].value_counts().to_dict() if 'orders' in tables else {},
@@ -769,6 +841,7 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame], *, readme=""
     products = enrich_products(catalogues)
     if products: tables['products'] = pd.DataFrame(products)
     clean = {role: frame.drop(columns=[c for c in frame if c.startswith('_')]) for role, frame in tables.items()}
+    original_profile.extra_columns = profile.extra_columns
     return clean, diagnostics
 
 
