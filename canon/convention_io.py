@@ -42,7 +42,7 @@ def request_schema(context):
     alternatives = {name: [] for name in SECTIONS}
     if fields:
         ref = all_ref
-        keys = arr(ref, maxItems=8, uniqueItems=True)
+        keys = arr(ref, maxItems=8)
         base = dict(table=table_ref)
         for grains in (('line', 'ledger_event'), ('order', 'ticket')):
             alternatives['grain'].append(obj(dict(base, column=ref, grain=enum(grains),
@@ -52,11 +52,11 @@ def request_schema(context):
                 kind=enum(['goods', 'adjustment', 'fee', 'return', 'note-total-header']),
                 patterns=arr(obj(dict(column=ref, pattern=string)), minItems=1, maxItems=8),
                 inherit_key=dict(keys, minItems=1 if inherits else 0),
-                inherit_fields=arr(ref, maxItems=32 if inherits else 0, uniqueItems=True))))
+                inherit_fields=arr(ref, maxItems=32 if inherits else 0))))
         alternatives['multi_value_columns'].append(obj(dict(base, column=ref,
             separator=string, meaning=string, amount_allocation=enum(['unspecified', 'equal']))))
         alternatives['composite_columns'].append(obj(dict(base, column=ref, pattern=string,
-            components=arr(string, minItems=1, maxItems=8, uniqueItems=True))))
+            components=arr(string, minItems=1, maxItems=8))))
         # A shared actual-column enum keeps the schema small even for exports
         # with many tables. Collection checks each selected table's membership.
         nullable_ref = dict(anyOf=[ref, dict(type='null')])
@@ -64,7 +64,7 @@ def request_schema(context):
             target_table=table_ref, join_column=all_ref, category_column=nullable_ref,
             target_category_column=string)))
         alternatives['adjustment_links'].append(obj(dict(base, key=dict(keys, minItems=1),
-            amount_column=ref, target_table=table_ref, target_key=arr(all_ref, minItems=1, maxItems=8, uniqueItems=True),
+            amount_column=ref, target_table=table_ref, target_key=arr(all_ref, minItems=1, maxItems=8),
             target_column=all_ref, already_net=boolean, operation=enum(['add', 'subtract']))))
     schema = obj({name: arr(dict(anyOf=choices), maxItems=48) if choices else
                 dict(type='array', maxItems=0, items=dict(type='string'))
