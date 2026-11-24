@@ -2,7 +2,6 @@
 import re
 import pandas as pd
 from canon.builder import extra_names, present
-from canon.schema import fields_for
 
 
 def validate_references(profile, conventions):
@@ -11,9 +10,9 @@ def validate_references(profile, conventions):
     for name, table in tables.items():
         mapping = profile.mappings.get(name)
         columns = mapping.columns if mapping else {}
-        fields[name] = ({h.field for cols in columns.values() for h in cols.values()} - {'extra'})
-        fields[name].update(extra_names(sorted({c for cols in columns.values() for c in cols})).values())
-        fields[name].update(fields_for(table.role) if not table.role.startswith('other:') else [])
+        extras = extra_names(sorted({c for cols in columns.values() for c in cols}))
+        fields[name] = {h.field if h.field != 'extra' else extras[c]
+                        for cols in columns.values() for c,h in cols.items()}
     def check(table, columns):
         if table not in fields or set(columns) - fields[table]:
             raise ValueError(f'Unknown convention reference: {table}: {columns}')
@@ -25,7 +24,18 @@ def validate_references(profile, conventions):
             check(table, [*rule.patterns, *rule.inherit_key, *rule.inherit_fields])
             if rule.inherit_fields and not rule.inherit_key:
                 raise ValueError('Inheritance requires an invoice key')
-            for pattern in rule.patterns.values(): re.compile(pattern)
+            for pattern in rule.patterns.values():
+                regex = re.compile(pattern, re.I)
+                # Match execution uses re.search, so zero-width matches on text
+                # and universal nonempty matches cannot classify row kinds.
+                # ^$ remains useful for an explicitly missing cell.
+                probes = ('Alpha', '0', ' ', '!', 'Tiền')
+                if not pattern or all(regex.search(value) for value in probes):
+                    raise ValueError('Degenerate row-kind pattern matches arbitrary text')
+                if regex.search('') and any(
+                        (match := regex.search(value)) is not None and match.start() == match.end()
+                        for value in probes):
+                    raise ValueError('Degenerate row-kind pattern matches empty text within values')
     for alias in conventions.alias_tables:
         check(alias.table, [alias.alias_column, alias.canonical_column] + ([alias.category_column] if alias.category_column else []))
         check(alias.target_table, [alias.join_column])

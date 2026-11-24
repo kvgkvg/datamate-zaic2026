@@ -33,6 +33,9 @@ MODELS = dict(A=Roles, B=Mapping, C=Values, D=Units, E=DateRange, repair=Repair)
 MODELS['F'] = Conventions
 TASKS['F'] = '''Extract ONLY explicit README conventions, checked against headers and samples.
 References use logical table names and mapped canonical/x_* fields from the supplied mappings.
+Every section is an array of entries with explicit table and column identities; never nest maps.
+Use ONLY names from convention_columns for column references, never raw source headers.
+grain entries use key_columns; row-kind patterns are [{column, pattern}] predicates.
 grain declares line/order/ticket/ledger_event per column; repeated measures require the grouping key.
 row_kinds uses regex patterns (all must match; ^$ matches missing) for goods, adjustment
 (discount/voucher/points), fee, return, note-total-header, with invoice keys and fields inherited
@@ -43,7 +46,10 @@ one capture per component. adjustment_links declares ledger keys and money, targ
 operation and whether target is already net (never deduct twice). Include repeated order totals
 even when mapped as line_amount; set revenue=true only for the README-defined revenue amount.
 Null/unknown fields mean no additional convention. Do not
-guess conventions from example values alone. No shop-specific assumptions.'''
+guess conventions from example values alone. Empty sections must be []. Only emit
+explicit non-default conventions; do not enumerate ordinary line-grain columns.
+Composite components and target_category_column are new output names, not source references.
+Keep the complete answer concise and within 4096 tokens. No shop-specific assumptions.'''
 
 
 def save_profile(profile, path):
@@ -57,6 +63,10 @@ def load_profile(path):
 
 def requests_for(shop, kind, key, context):
     schema = MODELS[kind].model_json_schema()
+    if kind == 'F':
+        from canon.convention_io import request_schema, column_inventory
+        context = dict(context, convention_columns=column_inventory(context))
+        schema = request_schema(context)
     if kind == 'B':
         schema['$defs']['Column']['properties']['field']['enum'] = sorted(mapping_fields_for(context['table']['role']))
     schema_text = json.dumps(schema, ensure_ascii=False)
@@ -65,8 +75,8 @@ def requests_for(shop, kind, key, context):
     for variant, n in [('sample', 3), ('reference', 1)]:
         yield dict(id=json.dumps([shop, kind, key, variant], ensure_ascii=False, separators=(',', ':')),
                    messages=prefix + [dict(role='user', content=TASKS[kind] + '\nJSON schema: ' + schema_text)],
-                   temperature=.6, max_tokens=8192, n=n,
-                   extra=dict(top_p=.95, top_k=20, chat_template_kwargs=dict(enable_thinking=True),
+                   temperature=.6, max_tokens=4096 if kind == 'F' else 8192, n=n,
+                   extra=dict(top_p=.95, top_k=20, chat_template_kwargs=dict(enable_thinking=kind != 'F'),
                               structured_outputs=dict(json=schema)))
 
 
@@ -489,10 +499,17 @@ def collect_stage(requests_path, responses_path, profiles, inventories):
         samples = []
         for text in texts:
             try:
-                sample = MODELS[kind].model_validate(_json(text)).model_dump()
+                data = _json(text)
                 if kind == 'F':
-                    from canon.conventions import validate_references
-                    validate_references(profiles[shop], Conventions.model_validate(sample))
+                    from canon.convention_io import collect_sample
+                    sample, rejected = collect_sample(data, profiles[shop])
+                    if rejected:
+                        print(f'collect warning: {shop}/F: rejected {len(rejected)} convention entries: {rejected}')
+                        # A rejected section is no evidence for an empty one.
+                        sample = {section: value for section, value in sample.items()
+                                  if value or not any(error.startswith(section + ':') for error in rejected)}
+                else:
+                    sample = MODELS[kind].model_validate(data).model_dump()
                 if kind == 'B':
                     sample = _mapping_sample(sample, request, key[1])
                 if kind == 'C':
@@ -522,10 +539,33 @@ def collect_stage(requests_path, responses_path, profiles, inventories):
         samples = [sample for variant in ('sample', 'greedy', 'reference')
                    for sample in variants.get(variant, [])]
         if not samples:
-            raise ValueError(f'{shop}/{kind}/{key}: zero samples parse')
+            if kind != 'F':
+                raise ValueError(f'{shop}/{kind}/{key}: zero samples parse')
+            print(f'collect warning: {shop}/F: zero usable samples; using empty convention sections')
+            profile.conventions = Conventions()
+            profile.confidence[f'{kind}/{encoded_key}/@unparseable'] = sum(
+                request['n'] for request_id, request in requests.items()
+                if json.loads(request_id)[:3] == [shop, kind, key])
+            continue
         if kind == 'A':
             samples = _align_roles(samples)
-        combined, confidence = majority(samples)
+        if kind == 'F':
+            from canon.conventions import validate_references
+            combined, confidence = Conventions().model_dump(), {}
+            for section in combined:
+                usable = [{section: sample[section]} for sample in samples if section in sample]
+                if not usable:
+                    continue
+                voted, ratios = majority(usable)
+                try:
+                    validate_references(profile, Conventions.model_validate(voted))
+                except (ValueError, re.error):
+                    voted = usable[-1]
+                    ratios[f'/{section}/@vote_fallback'] = 1
+                combined[section] = voted[section]
+                confidence.update(ratios)
+        else:
+            combined, confidence = majority(samples)
         if kind == 'A':
             _cover_roles(combined, samples, confidence)
         if kind == 'C':
@@ -534,8 +574,11 @@ def collect_stage(requests_path, responses_path, profiles, inventories):
             confidence.update(_rules_quality(combined, group_request, key))
         try:
             result = MODELS[kind].model_validate(combined)
+            if kind == 'F':
+                from canon.conventions import validate_references
+                validate_references(profile, result)
         except ValueError:
-            if kind not in ('C', 'D', 'E'):
+            if kind not in ('C', 'D', 'E', 'F'):
                 raise
             # Leaf votes can form an invalid combination (e.g. reversed dates).
             # Keep the last independently validated answer instead.
