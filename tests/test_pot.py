@@ -54,7 +54,11 @@ class PotTests(unittest.TestCase):
         # Synthetic references are only passed to evaluation, never the solver.
         write_jsonl(data / 'train/answers.jsonl', [dict(id='q1', type='number', answer=30),
                     dict(id='q2', type='unanswerable'), dict(id='q3', type='number', answer=1)])
-        write_jsonl(data / 'submission_gold.jsonl', [dict(id='q4', type='boolean', answer=True),
+        # Evaluate the synthetic held-out predictions through a separate train
+        # fixture, so the suite never enters public-reference evaluation.
+        evaluation = self.folder / 'eval_fixture/train'
+        write_jsonl(evaluation / 'questions.jsonl', questions[3:])
+        write_jsonl(evaluation / 'answers.jsonl', [dict(id='q4', type='boolean', answer=True),
                     dict(id='q5', type='string', answer='Alpha')])
         return data
 
@@ -115,7 +119,7 @@ def solve(frames, as_of):
         eval_dir = self.folder / 'eval'
         with contextlib.redirect_stdout(io.StringIO()):
             train = evaluate(run_dir / 'train_pred.jsonl', 'train', data, eval_dir)
-            public = evaluate(run_dir / 'public_pred.jsonl', 'public', data, eval_dir)
+            public = evaluate(run_dir / 'public_pred.jsonl', 'train', self.folder/'eval_fixture', eval_dir)
             groups = analyze(run_dir, data, eval_dir)
         self.assertEqual((train['correct'], train['wrong'], train['abstain']), (2, 0, 1))
         self.assertEqual((public['correct'], public['wrong'], public['abstain']), (1, 1, 0))

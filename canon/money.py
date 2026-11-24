@@ -84,6 +84,8 @@ def repair_order_amounts(tables):
     candidates &= sources.map(systematic).eq(True)
     keys = candidates[candidates].index
     mask = lines.order_id.isin(keys) & bad & expected.notna()
+    if 'convention_grain' in lines:
+        mask &= ~lines.convention_grain.map(lambda g: isinstance(g,dict) and 'line_amount' in g)
     repaired_keys = lines.loc[mask,'order_id'].unique()
     if len(repaired_keys):
         if 'goods_total' not in orders: orders['goods_total'] = float('nan')

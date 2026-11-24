@@ -115,6 +115,90 @@ class DateRange(Contract):
         return self
 
 
+class Grain(Contract):
+    grain: Literal['line', 'order', 'ticket', 'ledger_event'] = 'line'
+    key: list[str] = Field(default_factory=list)
+    revenue: bool = False  # Explicit README designation of the revenue amount.
+
+    @model_validator(mode='after')
+    def keyed(self):
+        if self.grain in ('order', 'ticket') and not self.key:
+            raise ValueError('Repeated measures require their grouping key')
+        return self
+
+
+class RowKind(Contract):
+    kind: Literal['goods', 'adjustment', 'fee', 'return', 'note-total-header']
+    patterns: dict[str, str] = Field(min_length=1)
+    inherit_key: list[str] = Field(default_factory=list)
+    inherit_fields: list[str] = Field(default_factory=list)
+
+
+class AliasTable(Contract):
+    table: str
+    alias_column: str
+    canonical_column: str
+    target_table: str
+    join_column: str
+    category_column: str | None = None
+    target_category_column: str = 'category'
+
+
+class MultiValue(Contract):
+    separator: str = Field(min_length=1)
+    meaning: str
+    amount_allocation: Literal['unspecified', 'equal'] = 'unspecified'
+
+
+class Composite(Contract):
+    pattern: str
+    components: list[str] = Field(min_length=1)
+
+
+class AdjustmentLink(Contract):
+    table: str
+    key: list[str] = Field(min_length=1)
+    amount_column: str
+    target_table: str
+    target_key: list[str] = Field(min_length=1)
+    target_column: str
+    already_net: bool
+    operation: Literal['add', 'subtract'] = 'subtract'
+
+    @model_validator(mode='after')
+    def same_keys(self):
+        if len(self.key) != len(self.target_key):
+            raise ValueError('Adjustment keys must have equal arity')
+        return self
+
+
+class Conventions(Contract):
+    # All references are logical table names and mapped canonical/x_* columns.
+    grain: dict[str, dict[str, Grain]] = Field(default_factory=dict)
+    row_kinds: dict[str, list[RowKind]] = Field(default_factory=dict)
+    alias_tables: list[AliasTable] = Field(default_factory=list)
+    multi_value_columns: dict[str, dict[str, MultiValue]] = Field(default_factory=dict)
+    composite_columns: dict[str, dict[str, Composite]] = Field(default_factory=dict)
+    adjustment_links: list[AdjustmentLink] = Field(default_factory=list)
+
+    @model_validator(mode='before')
+    @classmethod
+    def null_defaults(cls, data):
+        if data is None:
+            return {}
+        if not isinstance(data, dict): return data
+        result = {k:v for k,v in data.items() if v is not None or k not in cls.model_fields}
+        for name in ('grain','multi_value_columns','composite_columns'):
+            if isinstance(result.get(name),dict):
+                result[name] = {table:{column:value for column,value in columns.items() if value is not None}
+                                if isinstance(columns,dict) else columns
+                                for table,columns in result[name].items() if columns is not None}
+        if isinstance(result.get('row_kinds'),dict):
+            result['row_kinds'] = {table:[rule for rule in rules if rule is not None] if isinstance(rules,list) else rules
+                                  for table,rules in result['row_kinds'].items() if rules is not None}
+        return result
+
+
 class Profile(Contract):
     shop: str
     tables: list[LogicalTable] = Field(default_factory=list)
@@ -128,6 +212,7 @@ class Profile(Contract):
     affected_b: list[str] = Field(default_factory=list)
     affected_c: list[str] = Field(default_factory=list)
     extra_columns: dict[str, dict[str, str]] = Field(default_factory=dict)
+    conventions: Conventions = Field(default_factory=Conventions)
 
 
 class Roles(Contract):

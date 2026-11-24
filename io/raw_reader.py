@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import codecs
 import csv
+from itertools import islice
 from collections import Counter
 from io import StringIO
 from pathlib import Path
@@ -108,7 +109,7 @@ def _frame(rows, metadata, columns=None):
     return frame
 
 
-def _csv(path):
+def _csv(path, max_rows=None):
     text, encoding = decode_text(path.read_bytes())
     # Try complete records, allowing quoted delimiters and title/preamble rows.
     candidates = []
@@ -122,7 +123,7 @@ def _csv(path):
         score = max((count * (width - 1) for width, count in widths.items()), default=0)
         candidates.append((score, delimiter))
     delimiter = max(candidates, key=lambda item: item[0])[1]
-    return _frame(list(csv.reader(StringIO(text), delimiter=delimiter)),
+    return _frame(list(islice(csv.reader(StringIO(text), delimiter=delimiter), max_rows)),
                   {'format': 'csv', 'encoding': encoding, 'delimiter': delimiter})
 
 
@@ -139,7 +140,7 @@ def _rich_text(element):
                    element.findall(f'{S}r/{S}t'))
 
 
-def _xlsx(path):
+def _xlsx(path, max_rows=None):
     with ZipFile(path) as archive:
         shared = []
         if 'xl/sharedStrings.xml' in archive.namelist():
@@ -163,6 +164,7 @@ def _xlsx(path):
                     if element.tag != S + 'row':
                         continue
                     row_number = int(element.get('r', prior + 1))
+                    if max_rows is not None and row_number > max_rows: break
                     rows.extend([[] for _ in range(max(0, row_number - prior - 1))])
                     row = []
                     for cell in element.findall(S + 'c'):
@@ -185,7 +187,7 @@ def _xlsx(path):
             yield sheet.attrib['name'], _frame(rows, {'format': 'xlsx', 'cell_values': 'stored XML text'})
 
 
-def _sqlite(path):
+def _sqlite(path, max_rows=None):
     # mode=ro prevents creating or changing source files.
     connection = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)
     try:
@@ -194,18 +196,19 @@ def _sqlite(path):
             quoted = '"' + table.replace('"', '""') + '"'
             cursor = connection.execute(f'SELECT * FROM {quoted}')
             columns = [description[0] for description in cursor.description]
-            yield table, _frame(cursor.fetchall(), {'format': 'sqlite'}, columns)
+            yield table, _frame(cursor.fetchall() if max_rows is None else cursor.fetchmany(max_rows), {'format': 'sqlite'}, columns)
     finally:
         connection.close()
 
 
-def read_shop(shop_folder: str | Path, *, errors=None) -> dict[str, pd.DataFrame]:
+def read_shop(shop_folder: str | Path, *, errors=None, max_rows=None) -> dict[str, pd.DataFrame]:
     """Load every CSV, XLSX sheet, and SQLite table recursively; fail loudly.
 
     Keys are relative filenames, with ::sheet/table for containers. Only shop
     source files are accessed. Metadata includes 1-based header_row and warnings.
     """
     folder = Path(shop_folder)
+    if max_rows is not None and max_rows < 1: raise ValueError('max_rows must be positive')
     if not folder.is_dir():
         raise NotADirectoryError(folder)
     sources = {}
@@ -215,10 +218,10 @@ def read_shop(shop_folder: str | Path, *, errors=None) -> dict[str, pd.DataFrame
         name = path.relative_to(folder).as_posix()
         try:
             if path.suffix.lower() == '.csv':
-                sources[name] = _csv(path)
+                sources[name] = _csv(path, max_rows)
             else:
                 loader = _xlsx if path.suffix.lower() == '.xlsx' else _sqlite
-                for member, frame in loader(path):
+                for member, frame in loader(path, max_rows):
                     sources[f'{name}::{member}'] = frame
         except Exception as exc:
             if errors is not None:

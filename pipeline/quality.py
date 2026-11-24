@@ -91,6 +91,14 @@ def measure_quality(shop, spec):
         (role,field) not in shop._quality_available_fields
         for role,field in deps)
     features['quality_dependencies'] = sorted('.'.join(d) for d in deps)
+    roles = {t['name']:('lines' if t['role']=='sales' else t['role'])
+             for t in shop.metadata.get('profile',{}).get('tables',[])}
+    used_tables = {cap.split('.')[0] for cap in caps} | {r for r,_ in deps}
+    if spec.params.get('table'): used_tables.add(spec.params['table'])
+    applied = shop.metadata.get('diagnostics',{}).get('conventions',[])
+    features['conventions_applied'] = [c for c in applied if c.get('role',roles.get(c['table'],c['table'])) in used_tables
+        or 'other:'+c['table'] in used_tables or 'other_'+c['table'] in used_tables]
+    features['convention_dependency'] = bool(features['conventions_applied'])
     # Multi-value answers can depend on different measures in their children.
     outputs = spec.outputs or ([] if spec.series is None else [spec.series])
     for output in outputs:
@@ -101,4 +109,6 @@ def measure_quality(shop, spec):
         quality = measure_quality(shop,child)
         features['dependency_quality_failed'] |= quality['dependency_quality_failed']
         features['quality_dependencies'] = sorted(set(features['quality_dependencies']) | set(quality['quality_dependencies']))
+        features['convention_dependency'] |= quality['convention_dependency']
+        features['conventions_applied'] += [c for c in quality['conventions_applied'] if c not in features['conventions_applied']]
     return features

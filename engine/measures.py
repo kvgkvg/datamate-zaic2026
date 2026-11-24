@@ -37,6 +37,8 @@ def select(rows, filters=()):
 
 
 def total(rows, field):
+    from .conventions import rows_once
+    rows = rows_once(rows, field)
     if any(r.get(field) is None for r in rows): raise Unanswerable(f'Thiếu {field}')
     return sum(r[field] for r in rows)
 
@@ -147,7 +149,7 @@ def orders_per_customer(s,p,f=(),**kw):
 
 @measure('Giá vốn dòng theo đơn vị bán, không tính lại từ lô.', ('lines.cost_per_unit',))
 def cogs(s,p,f=(),**kw):
-    rows = sales(s,p,f)
+    rows = sales(s,p,f,True)
     total(rows, 'qty'); total(rows, 'cost_per_unit')
     return sum(r['qty']*r['cost_per_unit'] for r in rows)
 
@@ -490,14 +492,27 @@ def other_tables(s,p,f=(),table=None,field=None,date_field='date',aggregation='s
         raise Unanswerable('Cần tên bảng other_*')
     if date_field is None:
         if p.kind != 'all_data': raise Unanswerable('Bảng không ngày không hỗ trợ lọc kỳ')
-        rows = select(s.require(table), f)
-    else: rows=select(s.dated(table,date_field,p),f)
-    if aggregation=='count': return len(rows)
+        rows = s.require(table)
+    else: rows=s.dated(table,date_field,p)
+    if aggregation=='count':
+        from .conventions import explode
+        return len(select(explode(rows,field) if field else rows, f))
+    rows = select(rows,f)
     if field is None: raise Unanswerable('Cần cột số đo')
     if aggregation=='distinct': return len({r[field] for r in rows})
     if aggregation=='sum': return total(rows,field)
     if aggregation=='average': return divide(total(rows,field),len(rows))
     raise Unanswerable('Phép tổng hợp chưa định nghĩa')
+
+
+@measure('Đếm từng việc/dịch vụ trong ô nhiều giá trị theo quy ước README; params.field là cột công việc, không chia tiền phiếu.', ('lines',),'count','count')
+def service_count(s,p,f=(),field=None,**kw):
+    from .conventions import explode
+    if field is None: raise Unanswerable('Cần cột công việc')
+    rows = s.lines(p)
+    if not any(field in (r.get('convention_multi') or {}) for r in rows):
+        raise Unanswerable('Thiếu quy ước công việc nhiều giá trị')
+    return len(select(explode(rows,field),f))
 
 
 @measure('Thành viên mới theo ngày đăng ký, kể cả chưa mua.', ('customers.registered_date',),'count','count')

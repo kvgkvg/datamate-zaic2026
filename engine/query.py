@@ -155,7 +155,9 @@ class EntityResolver:
                 name = name or code
                 choices.setdefault(str(code),(str(name),set()))[1].update([str(code),str(name),*aliases])
         if dim in ('product','product_id','product_name'):
-            for key,r in s.products.items(): add(key,r.get('name'),r.get('aliases') or [])
+            for key,r in s.products.items():
+                add(key,r.get('name'),[*(r.get('aliases') or []), *(r.get('convention_aliases_name') or []),
+                    *(r.get('convention_aliases_product_id') or [])])
         elif dim in ('category','active_ingredient','ingredient','brand'):
             col='active_ingredient' if dim=='ingredient' else dim
             for r in s.products.values(): add(r.get(col),r.get(col))
@@ -163,7 +165,9 @@ class EntityResolver:
             for r in s.tables.get('customers',[]): add(r.get('customer_id'),r.get('name'))
             for r in s.tables.get('orders',[]): add(s.customer_key(r),r.get('customer_name'))
         elif dim in ('staff','staff_id'):
-            for r in s.tables.get('orders',[]): add(r.get('staff_id') or r.get('staff_name'),r.get('staff_name'))
+            for r in s.tables.get('orders',[]):
+                add(r.get('staff_id') or r.get('staff_name'),r.get('staff_name'),
+                    r.get('convention_aliases_staff_name') or r.get('convention_aliases_staff_id') or [])
         elif dim=='supplier':
             for r in s.tables.get('purchases',[]): add(r.get('supplier'),r.get('supplier'))
         else:
@@ -239,13 +243,19 @@ def _label(shop,dim,key):
 
 
 def _group_source(shop,period,spec):
+    if spec.measure == 'service_count':
+        from .conventions import explode
+        return explode(shop.lines(period),spec.params.get('field'))
     if spec.measure.startswith(('purchase','supplier','avg_purchase')):
         return [r for r in shop.dated('purchases','date',period) if r.get('status')!='cancelled']
     if spec.measure=='other_tables':
         if spec.params.get('date_field','date') is None:
             if period.kind != 'all_data': raise Unanswerable('Bảng không ngày không hỗ trợ lọc kỳ')
-            return shop.require(spec.params['table'])
-        return shop.dated(spec.params['table'],spec.params.get('date_field','date'),period)
+            rows = shop.require(spec.params['table'])
+        else: rows = shop.dated(spec.params['table'],spec.params.get('date_field','date'),period)
+        from .conventions import explode
+        field = spec.params.get('field')
+        return explode(rows,field) if field and spec.params.get('aggregation') == 'count' else rows
     if spec.measure.startswith(('stock','out_of_stock')): return stock_rows(shop,period)
     if spec.measure.startswith(('expiring','nearest_expiry')): return lot_rows(shop,period,n=spec.params.get('n'))
     if spec.measure=='new_members': return shop.dated('customers','registered_date',period)
@@ -307,6 +317,8 @@ def execute(shop, spec, *, calendar_path=None):
                 children.append(result)
             return Result([r.value for r in children], 'list', {
                 'repairs': repairs,
+                'convention_dependency': any(r.evidence.get('convention_dependency') for r in children),
+                'conventions': [c for r in children for c in r.evidence.get('conventions',[])],
                 'entities': [e for r in children for e in r.evidence.get('entities', [])],
                 'derived_dependency': any(r.evidence.get('derived_dependency') for r in children),
                 'outputs': [r.evidence for r in children]})
@@ -499,7 +511,10 @@ def execute(shop, spec, *, calendar_path=None):
             raise Abstain('Kết quả không phải một số')
         if q.output.type=='list' and not isinstance(value,list): raise Abstain('Kết quả không phải danh sách')
         from .comparison import derived_dependency
+        from .conventions import provenance
+        conventions = provenance(shop,q)
         return Result(value,q.output.type,{'repairs':repairs, 'derived_dependency':derived_dependency(shop,q), 'compare_period': {'start':cp.start.isoformat(),'end':cp.end.isoformat()} if cp else None, 'measure':q.measure,'period':{'start':p.start.isoformat(),'end':p.end.isoformat()},
+                                           'convention_dependency':bool(conventions), 'conventions':conventions,
                                            'entity_mentions_dropped':dropped,'as_of':shop.as_of.isoformat(),'entities':resolved,'filters':[f.model_dump() for f in filters],
                                            'derivations':shop.metadata.get('derivations',{})})
     except (Unanswerable,Abstain) as error: return error

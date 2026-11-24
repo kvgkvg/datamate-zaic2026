@@ -327,7 +327,7 @@ def _mapped(profile, table, frames, metrics, money_scale=1):
                 for row in out.loc[missing_dates].to_dict('records'):
                     candidates = recorded_day(row)
                     recovered.append(next(iter(candidates)) if len(candidates)==1 else None)
-                dates.loc[missing_dates] = recovered
+                dates.loc[missing_dates] = pd.to_datetime(recovered, errors='coerce')
                 dates = dates.ffill()
             for idx in out.index[totals]:
                 labels = [str(v) for v in out.loc[idx].values if present(v) and re.match(
@@ -617,11 +617,15 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame], *, readme=""
     from .repair import repair_profile
     profile, profile_repairs = repair_profile(profile, readme)
     profile.extra_columns = {}
+    from .conventions import local, joins, validate_references
+    validate_references(profile, profile.conventions)
+    applied_conventions = []
     metrics, tables, logical_frames, warnings = [], {}, {}, []
     for table in profile.tables:
         try:
             from .money import unit_scale
             frame = _mapped(profile, table, frames, metrics, unit_scale(readme))
+            frame = local(frame, table.name, profile.conventions, applied_conventions)
             if table.role in ('sales', 'lines', 'orders'):
                 if 'order_id' not in frame:
                     raise ValueError(f'{table.role} requires order_id; rerun affected Stage B')
@@ -653,10 +657,14 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame], *, readme=""
             if table.role in ('sales', 'lines', 'orders') and not rules:
                 _statuses(frame, None)
             logical_frames[table.name] = frame
-            role = 'lines' if table.role == 'sales' else table.role if table.role in TABLES else 'other:' + table.name
-            tables[role] = pd.concat([tables[role], frame], ignore_index=True) if role in tables else frame
         except Exception as exc:
             warnings.append(dict(table=table.name, kind='skipped_table', message=f'{type(exc).__name__}: {exc}'))
+    joins(logical_frames, profile.conventions, applied_conventions)
+    for table in profile.tables:
+        if table.name not in logical_frames: continue
+        frame = logical_frames[table.name]
+        role = 'lines' if table.role == 'sales' else table.role if table.role in TABLES else 'other:' + table.name
+        tables[role] = pd.concat([tables[role], frame], ignore_index=True) if role in tables else frame
     if not any(role in tables and len(tables[role]) for role in ('orders', 'lines')):
         raise ValueError('No sales data at all: ' + json.dumps(warnings, default=json_default))
     if 'orders' in tables and not any(t.role in ('sales', 'lines') for t in profile.tables):
@@ -681,7 +689,7 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame], *, readme=""
         conflicts += count
     if 'lines' in tables:
         lines = tables['lines']
-        fields = [c for c in lines if c in TABLES['orders'].model_fields or c.startswith('_')]
+        fields = [c for c in lines if c in TABLES['orders'].model_fields or c.startswith(('_', 'convention_'))]
         derived, count = _order_headers(lines[fields])
         conflicts += count
         if 'orders' in tables:
@@ -705,7 +713,9 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame], *, readme=""
             r'\b(?:voucher|diem|phi ship|phi giao|phi phuc vu)\b', regex=True)
         negative = lines.get('line_amount', pd.Series(float('nan'), index=lines.index)).lt(0)
         flagged = lines.get('is_non_goods', pd.Series(False, index=lines.index)).eq(True)
-        lines['is_non_goods'] = flagged | (~matched & (negative | service))
+        inferred = flagged | (~matched & (negative | service))
+        lines['is_non_goods'] = inferred.where(lines.get('row_kind', pd.Series(None,index=lines.index)).isna(),
+            ~lines.get('row_kind', pd.Series(None,index=lines.index)).isin(['goods','return']))
     _enrich(tables, 'orders', 'customers', 'customer_id', 'customer_name', 'customer_id', 'name',
             dict(customer_id='customer_id', customer_name='name', customer_phone='phone', customer_group='group'))
     factors = _conversion_factors(profile, tables, warnings)
@@ -827,7 +837,11 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame], *, readme=""
             extras = [c for c in frame if c.startswith('x_')]
             frame['extra'] = [{c: r[c] for c in extras if present(r[c])} for r in frame.to_dict('records')]
         # Builder-only join flags and source lineage stay in diagnostics, not user tables.
-    diagnostics = dict(profile_repairs=profile_repairs, derivations=amount_provenance if 'lines' in tables else {},
+    convention_roles = {t.name:('lines' if t.role=='sales' else t.role if t.role in TABLES else 'other:'+t.name)
+                        for t in profile.tables}
+    for convention in applied_conventions:
+        convention['role'] = convention_roles[convention['table']]
+    diagnostics = dict(conventions=applied_conventions, profile_repairs=profile_repairs, derivations=amount_provenance if 'lines' in tables else {},
                        repaired_detail_headers=detail_headers if 'orders' in tables and 'detail_headers' in locals() else 0,
                        embedded_totals=[m['embedded_total'] for m in metrics if 'embedded_total' in m],
                        status_layers=tables['orders']['_status_layer'].value_counts().to_dict() if 'orders' in tables else {},
@@ -878,6 +892,8 @@ def save_tables(tables, diagnostics, profile, destination):
         extension = 'pkl'
     manifest = dict(tables={}, capabilities={role: role in tables for role in TABLES},
                     other_tables={}, json_columns={}, diagnostics=diagnostics)
+    manifest['convention_table_roles'] = {t.name:('lines' if t.role=='sales' else t.role if t.role in TABLES else 'other:'+t.name)
+                                          for t in profile.tables}
     for role, frame in tables.items():
         filename = ('other_' + slug(role[6:]) + '_' + hashlib.sha256(role.encode()).hexdigest()[:8] if role.startswith('other:') else role) + '.' + extension
         path = folder / filename

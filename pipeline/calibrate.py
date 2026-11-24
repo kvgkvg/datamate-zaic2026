@@ -33,6 +33,8 @@ def threshold_key(row, model='type'):
         key += '|warnings=' + str(f.get('warning_count',0) > 0)
     if model == 'type_dependency':
         key += '|dependency=' + str(bool(row['features'].get('dependency_quality_failed',False)))
+    if model == 'convention_dependency':
+        key += '|convention=' + str(bool(row['features'].get('convention_dependency',False)))
     return key
 
 
@@ -61,7 +63,7 @@ def calibrate(run_dir, data_root=DATA_ROOT, out=None):
     shops = sorted({questions[r['id']]['business_id'] for r in rows})
     if len(shops) < 2: raise ValueError('Group calibration needs at least two shops')
     candidates = {}
-    for model in ('type', 'type_provenance', 'type_provenance_entity', 'type_quality', 'type_dependency'):
+    for model in ('type', 'type_provenance', 'type_provenance_entity', 'type_quality', 'type_dependency', 'convention_dependency'):
         oof, folds = [], {}
         for shop in shops:
             train = [r for r in rows if questions[r['id']]['business_id'] != shop]

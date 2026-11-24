@@ -15,7 +15,9 @@ def derive_line_amounts(lines, orders):
         lines.loc[mask,'line_amount'] = values[mask]
         provenance[rule] = int(mask.sum())
     if {'qty','unit_price'} <= set(lines):
-        fill(lines.qty * lines.unit_price - lines.get('line_discount', pd.Series(0,index=lines.index)).fillna(0),
+        safe = lines.apply(lambda r: all((r.get('convention_grain') or {}).get(f,{}).get('grain','line') == 'line'
+                          for f in ('qty','unit_price','line_discount')),axis=1) if 'convention_grain' in lines else pd.Series(True,index=lines.index)
+        fill((lines.qty * lines.unit_price - lines.get('line_discount', pd.Series(0,index=lines.index)).fillna(0)).where(safe),
              'line_amount=qty*unit_price-line_discount')
     counts = lines.groupby('order_id').size()
     if 'order_id' in orders:

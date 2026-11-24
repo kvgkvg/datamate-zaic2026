@@ -22,13 +22,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='action', required=True)
     stage = sub.add_parser('stage')
-    stage.add_argument('stage', choices=['A', 'B', 'C', 'build', 'validate', 'repair'])
+    stage.add_argument('stage', choices=['A', 'B', 'C', 'F', 'build', 'validate', 'repair'])
     stage.add_argument('--shops', default='all', help='all or comma-separated inventory shop IDs')
     stage.add_argument('--artifacts', type=Path, default=ROOT / 'artifacts')
     stage.add_argument('--data-root', type=Path, default=DATA_ROOT)
     stage.add_argument('--only-affected', action='store_true', help='B/C: upgrade flat profiles and prepare only pending tables')
     stage.add_argument('--only-invalid', action='store_true', help='B: prepare only tables with invalid canonical mapping fields')
-    stage.add_argument('--inventory-only', action='store_true', help='C: cached value samples only; regenerate on cloud for full values')
+    stage.add_argument('--inventory-only', action='store_true', help='C/F: cached column samples only; omit for actual rows/full values')
     stage.add_argument('--launch', action='store_true', help='Explicit network action: push and launch detached')
     stage.add_argument('--collect', action='store_true', help='Ingest local responses.jsonl without network')
     stage.add_argument('--pull', action='store_true', help='Explicit network action: pull the launched job before collection')
@@ -108,7 +108,12 @@ def main(argv=None):
             raise SystemExit('Validation failures recorded; prepare stage repair.')
     else:
         frames = None
-        if args.stage == 'C' and not args.inventory_only:
+        if args.stage == 'F' and not args.inventory_only:
+            # Bounded real rows preserve cell relationships without loading a
+            # whole shop, including large shops reserved for cloud rebuilds.
+            frames = lambda shop: read_shop(shop_folder(args.data_root,inventories[shop]),
+                max_rows=max(100, max((s.header_row or 1 for t in profiles[shop].tables for s in t.sources),default=1)+5))
+        elif args.stage == 'C' and not args.inventory_only:
             # prepare_stage consumes and releases one shop at a time.
             frames = lambda shop: read_shop(shop_folder(args.data_root, inventories[shop]))
         elif args.stage == 'B':

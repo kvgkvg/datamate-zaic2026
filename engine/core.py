@@ -60,7 +60,9 @@ def restore_sales(tables):
     for line in restored:
         if line.get('line_amount') is None:
             order = orders.get(line.get('order_id'), {})
-            if line.get('qty') is not None and line.get('unit_price') is not None:
+            if line.get('qty') is not None and line.get('unit_price') is not None and all(
+                    (line.get('convention_grain') or {}).get(f,{}).get('grain','line') == 'line'
+                    for f in ('qty','unit_price','line_discount')):
                 line['line_amount'] = line['qty'] * line['unit_price'] - (line.get('line_discount') or 0)
                 line.setdefault('derivations', []).append('line_amount=qty*unit_price-line_discount')
             elif counts[line.get('order_id')] == 1:
@@ -118,12 +120,22 @@ class Shop:
         products = enrich_products(self.tables)
         if products: self.tables['products'] = products
         self.products = {str(r.get('product_id') or r.get('name')): r for r in products}
+        alias_name_codes = {}
+        for product in products:
+            if product.get('product_id') is not None and product.get('name') is not None:
+                alias_name_codes.setdefault(identity(product['name']),set()).add(product['product_id'])
         # Some exports have only sale lines. Their recorded names/codes still
         # form an entity catalogue; no price/category is inferred from names.
         for r in self.tables.get('lines', []):
+            if not r.get('product_id') and r.get('convention_aliases_product_name'):
+                codes = alias_name_codes.get(identity(r.get('product_name')),set())
+                if len(codes) == 1: r['product_id'] = next(iter(codes))
             key = str(r.get('product_id') or r.get('product_name') or '')
             if not key or r.get('is_non_goods'): continue
             product = self.products.setdefault(key, dict(product_id=r.get('product_id'), name=r.get('product_name')))
+            aliases = r.get('convention_aliases_product_name') or r.get('convention_aliases_product_id')
+            if aliases:
+                product['aliases'] = list(dict.fromkeys([*(product.get('aliases') or []), *aliases]))
             for field in ('name', 'base_unit', 'category', 'brand', 'size', 'active_ingredient'):
                 value = r.get('product_name') if field == 'name' else r.get(field)
                 if product.get(field) is None and value is not None: product[field] = value
@@ -260,6 +272,9 @@ class Shop:
             if line.get('order_id') not in orders: continue
             p = self.product(line.get('product_id') or line.get('product_name'))
             r = {**p, **orders[line['order_id']], **{k:v for k,v in line.items() if v is not None}}
+            for field in ('convention_grain','convention_multi'):
+                if orders[line['order_id']].get(field) or line.get(field):
+                    r[field] = {**(orders[line['order_id']].get(field) or {}), **(line.get(field) or {})}
             for field in ('status', 'order_date', 'order_ts'):
                 r[field] = orders[line['order_id']].get(field)
             r['product'] = line.get('product_id') or line.get('product_name')

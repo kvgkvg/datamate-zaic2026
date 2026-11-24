@@ -9,7 +9,7 @@ import hashlib
 import unicodedata
 
 from canon.builder import extra_names
-from canon.profile import DateRange, Mapping, Profile, Repair, Roles, Rules, Units, Values, invalid_mapping_tables
+from canon.profile import Conventions, DateRange, Mapping, Profile, Repair, Roles, Rules, Units, Values, invalid_mapping_tables
 from canon.schema import TABLES, fields_for, mapping_fields_for
 from llm.batch import prepare, write_jsonl
 from scripts.common import read_jsonl
@@ -30,6 +30,20 @@ TASKS = {
     'repair': 'Repair ONLY the failing profile slices using the checks, examples, README and inventory. Return mappings/rules patches keyed by logical table name, plus corrected units/date_range. Keep all columns including extras. This is the only repair round; do not hide bad values or drop rows to make checks pass.',
 }
 MODELS = dict(A=Roles, B=Mapping, C=Values, D=Units, E=DateRange, repair=Repair)
+MODELS['F'] = Conventions
+TASKS['F'] = '''Extract ONLY explicit README conventions, checked against headers and samples.
+References use logical table names and mapped canonical/x_* fields from the supplied mappings.
+grain declares line/order/ticket/ledger_event per column; repeated measures require the grouping key.
+row_kinds uses regex patterns (all must match; ^$ matches missing) for goods, adjustment
+(discount/voucher/points), fee, return, note-total-header, with invoice keys and fields inherited
+ONLY from goods rows. alias_tables declares abbreviation/nickname joins to canonical names and
+optional categories. multi_value_columns gives a literal separator and meaning; never allocate
+money unless README explicitly permits equal allocation. composite_columns uses a regex with
+one capture per component. adjustment_links declares ledger keys and money, target keys/column,
+operation and whether target is already net (never deduct twice). Include repeated order totals
+even when mapped as line_amount; set revenue=true only for the README-defined revenue amount.
+Null/unknown fields mean no additional convention. Do not
+guess conventions from example values alone. No shop-specific assumptions.'''
 
 
 def save_profile(profile, path):
@@ -288,6 +302,18 @@ def prepare_stage(stage, inventories, profiles, directory, *, frames=None, repor
                                                      canonical=_canonical().get(table.role, _canonical()))):
                         request['source_groups'] = {group['name']: {s['name']: s['columns'] for s in group['members']}}
                         records.append(request)
+        elif stage == 'F':
+            samples = {}
+            if shop_frames is not None:
+                for group in source_groups(inventory['sources']):
+                    source = group['members'][0]['name']
+                    if source in shop_frames:
+                        samples[source] = shop_frames[source].head(5).fillna('').to_dict('records')
+            records += list(requests_for(shop, 'F', '', dict(context,
+                inventory=compact_context(inventory), sample_rows=samples, tables=[t.model_dump() for t in profile.tables],
+                mappings={k:v.model_dump() for k,v in profile.mappings.items()},
+                extra_names={t:extra_names(sorted({c for cols in m.columns.values() for c in cols}))
+                             for t,m in profile.mappings.items()})))
         elif stage == 'C':
             for table in profile.tables:
                 if only_affected and table.name not in profile.affected_c:
@@ -440,6 +466,10 @@ def collect_stage(requests_path, responses_path, profiles, inventories):
             context = json.loads(request['messages'][1]['content'])
             if 'mapping' in context and context['mapping'] != profiles[shop].mappings[key].model_dump():
                 raise ValueError('Mapping changed after C preparation; prepare Stage C again after collecting B')
+        if kind == 'F':
+            context = json.loads(request['messages'][1]['content'])
+            if context['mappings'] != {k:v.model_dump() for k,v in profiles[shop].mappings.items()}:
+                raise ValueError('Mappings changed after F preparation; prepare Stage F again')
     responses = read_jsonl(responses_path)
     extra = set(responses) - set(requests)
     if extra:
@@ -460,6 +490,9 @@ def collect_stage(requests_path, responses_path, profiles, inventories):
         for text in texts:
             try:
                 sample = MODELS[kind].model_validate(_json(text)).model_dump()
+                if kind == 'F':
+                    from canon.conventions import validate_references
+                    validate_references(profiles[shop], Conventions.model_validate(sample))
                 if kind == 'B':
                     sample = _mapping_sample(sample, request, key[1])
                 if kind == 'C':
@@ -478,7 +511,7 @@ def collect_stage(requests_path, responses_path, profiles, inventories):
                                     raise ValueError('Unknown source')
                                 source['name'] = matches[0]
                 samples.append(sample)
-            except (ValueError, TypeError, KeyError, AttributeError):
+            except (ValueError, TypeError, KeyError, AttributeError, re.error):
                 continue
         groups.setdefault((shop, kind, json.dumps(key)), {})[variant] = samples
     # Work on copies: failed validation must not mutate caller profiles.
@@ -556,6 +589,10 @@ def collect_stage(requests_path, responses_path, profiles, inventories):
             profile.rules.update(result.rules)
             if key in profile.affected_c:
                 profile.affected_c.remove(key)
+        elif kind == 'F':
+            from canon.conventions import validate_references
+            validate_references(profile, result)
+            profile.conventions = result
         elif kind == 'D':
             profile.units = result
         elif kind == 'E':

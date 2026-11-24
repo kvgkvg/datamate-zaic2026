@@ -130,18 +130,23 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(decoded['sources'][0]['columns'], original['sources'][0]['columns'])
 
     def test_official_eval_wrong_missing_and_error_details(self):
-        # A synthetic missing-ID file exercises abstention; a wrong type needs no answer access.
-        from scripts.common import DATA_ROOT, read_jsonl
-        questions = read_jsonl(DATA_ROOT / 'public_test/questions.jsonl')
+        # Evaluator wiring must never require real public references.
+        from scripts.common import read_jsonl
+        data = self.folder / 'eval_data'
+        (data / 'train').mkdir(parents=True)
+        questions = {f'synthetic_{i}': dict(id=f'synthetic_{i}',business_id='synthetic',
+                     question='Synthetic evaluator fixture',as_of_date='2026-01-01') for i in range(3)}
+        (data / 'train/questions.jsonl').write_text(''.join(json.dumps(q)+'\n' for q in questions.values()))
+        (data / 'train/answers.jsonl').write_text(''.join(json.dumps(dict(id=qid,type='number',answer=7))+'\n' for qid in questions))
         qid = next(iter(questions))
         prediction = self.folder / 'wrong.jsonl'
         prediction.write_text(json.dumps({'id': qid, 'type': 'invalid'}) + '\n')
         with contextlib.redirect_stdout(io.StringIO()):
-            result = evaluate(prediction, 'public')
+            result = evaluate(prediction, 'train', data_root=data, destination=self.folder/'eval_output')
         self.assertEqual(result['wrong'], 1)
-        self.assertEqual(result['abstain'], 999)
-        self.assertEqual(result['penalized_accuracy'], -.001)
-        error = json.loads((ROOT / 'artifacts/eval/wrong_errors.jsonl').read_text())
+        self.assertEqual(result['abstain'], 2)
+        self.assertAlmostEqual(result['penalized_accuracy'], -1/3, places=6)
+        error = json.loads((self.folder / 'eval_output/wrong_errors.jsonl').read_text())
         self.assertEqual(error['question'], questions[qid]['question'])
         self.assertEqual(error['as_of_date'], questions[qid]['as_of_date'])
         self.assertIn('ref', error)

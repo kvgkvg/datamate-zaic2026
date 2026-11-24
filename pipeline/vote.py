@@ -41,6 +41,7 @@ def vote(samples, expected=None):
     for name in ('qty_base_missing_ratio', 'goods_qty_base_missing_ratio', 'parse_failure_ratio', 'warning_count'):
         features[name] = max((s.get('quality',{}).get(name,0) for s in samples),default=0)
     features['dependency_quality_failed'] = any(s.get('quality',{}).get('dependency_quality_failed',False) for s in winner)
+    features['convention_dependency'] = any(s.get('quality',{}).get('convention_dependency',False) for s in winner)
     candidate = winner[0]['result'] if winner and not tied else {'type':'abstain'}
     return dict(candidate=candidate, features=features)
 

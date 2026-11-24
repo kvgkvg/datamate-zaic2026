@@ -107,6 +107,13 @@ class MeasureTests(unittest.TestCase):
 
 class EdgeCaseTests(unittest.TestCase):
     def setUp(self): self.p=Period(D(2024,3,1),D(2024,3,10))
+    def test_service_count_declared_cells(self):
+        tables=fixture()
+        with self.assertRaises(Unanswerable):
+            evaluate('service_count',Shop(tables,as_of='2024-03-10'),self.p,field='jobs')
+        tables['lines']=[dict(order_id='1',jobs='wash;repair',line_amount=100,
+            convention_multi={'jobs':dict(separator=';',meaning='services',amount_allocation='unspecified')})]
+        self.assertEqual(evaluate('service_count',Shop(tables,as_of='2024-03-10'),self.p,field='jobs'),2)
     def test_missing_irrelevant_cost_does_not_block_profit(self):
         t=fixture();t['lines'][4]['cost_per_unit']=None
         self.assertEqual(evaluate('gross_profit',Shop(t,as_of='2024-03-10'),self.p),310)
