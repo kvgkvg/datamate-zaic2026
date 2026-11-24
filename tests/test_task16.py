@@ -250,7 +250,7 @@ class ConventionTests(unittest.TestCase):
     def test_f_stage_cached_collection(self):
         from scripts.inventory import load_inventory
         # Minimal inventory with real profiler structure; no production fixtures.
-        inv=dict(readme='Each ticket total repeats under its ID.',sources=[dict(name='source',n_rows=2,columns=['order_id'],
+        inv=dict(split='train',readme='line_amount repeats under its order_id.',sources=[dict(name='source',n_rows=2,columns=['order_id'],
             column_stats={'order_id':dict(guessed_kind='text',n_distinct=1,examples=['A'])})])
         p=profile()
         with tempfile.TemporaryDirectory() as d:
@@ -258,8 +258,10 @@ class ConventionTests(unittest.TestCase):
             requests=[json.loads(line) for line in (Path(d)/'requests.jsonl').read_text().splitlines()]
             self.assertIn('extra_names',json.loads(requests[0]['messages'][1]['content']))
             self.assertEqual(json.loads(requests[0]['messages'][1]['content'])['sample_rows']['source'][0]['order_id'],'A')
-            response=[dict(id=r['id'],choices=[json.dumps({'grain':{'sale':{'line_amount':dict(grain='order',key=['order_id'])}}})]*r['n']) for r in requests]
+            response=[dict(id=r['id'],choices=[json.dumps({'grain':{'sale':{'line_amount':dict(grain='order',key=['order_id'],evidence='line_amount repeats under its order_id.')}}})]*r['n']) for r in requests]
             (Path(d)/'responses.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in response))
-            updated=collect_stage(Path(d)/'requests.jsonl',Path(d)/'responses.jsonl',{'synthetic':p},{'synthetic':inv})
+            from unittest.mock import patch
+            with patch('canon.profiler.read_shop',return_value={'source':frame().assign(line_amount=100)}):
+                updated=collect_stage(Path(d)/'requests.jsonl',Path(d)/'responses.jsonl',{'synthetic':p},{'synthetic':inv})
             self.assertEqual(updated['synthetic'].conventions.grain['sale']['line_amount'].grain,'order')
             self.assertFalse(p.conventions.grain)

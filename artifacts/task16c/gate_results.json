@@ -1,0 +1,408 @@
+{
+  "stats": {
+    "pa": 0.6673333333333333,
+    "shops": {
+      "biz_101": 1.0,
+      "biz_102": 0.865546218487395,
+      "biz_103": 0.6134453781512605,
+      "biz_104": 0.7478991596638656,
+      "biz_105": 0.12605042016806722,
+      "biz_106": 0.3445378151260504,
+      "biz_107": 1.0,
+      "biz_108": 0.8739495798319328,
+      "biz_109": 0.5932203389830508,
+      "biz_110": 1.0,
+      "biz_111": 0.6864406779661016,
+      "biz_112": 0.559322033898305,
+      "biz_113": 0.975,
+      "biz_114": 0.975,
+      "biz_115": 0.8728813559322034,
+      "biz_116": 0.8050847457627118,
+      "biz_117": 0.5847457627118644,
+      "biz_118": 0.5254237288135594,
+      "biz_119": 0.7033898305084746,
+      "biz_120": 0.652542372881356,
+      "biz_121": 0.5423728813559322,
+      "biz_122": 0.6779661016949152,
+      "biz_123": 0.4152542372881356,
+      "biz_124": 0.4406779661016949,
+      "biz_125": 0.975,
+      "biz_126": 1.0,
+      "biz_127": 0.7203389830508474,
+      "biz_128": 0.7203389830508474,
+      "biz_129": 0.847457627118644,
+      "biz_130": 0.6694915254237288
+    },
+    "model": "type_provenance_entity"
+  },
+  "accepted": {
+    "biz_101": {
+      "grain": true,
+      "row_kinds": false,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "biz_102": {
+      "grain": true,
+      "row_kinds": false,
+      "alias_tables": true,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "biz_103": {
+      "grain": true,
+      "row_kinds": true,
+      "alias_tables": true,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "biz_104": {
+      "grain": true,
+      "row_kinds": false,
+      "alias_tables": true,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "biz_105": {
+      "grain": true,
+      "row_kinds": true,
+      "alias_tables": true,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "biz_106": {
+      "grain": false,
+      "row_kinds": true,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "biz_107": {
+      "grain": false,
+      "row_kinds": true,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "biz_108": {
+      "grain": false,
+      "row_kinds": false,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": true,
+      "adjustment_links": false
+    },
+    "biz_109": {
+      "grain": false,
+      "row_kinds": true,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": true,
+      "adjustment_links": false
+    },
+    "biz_110": {
+      "grain": false,
+      "row_kinds": false,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "biz_111": {
+      "grain": false,
+      "row_kinds": true,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "biz_112": {
+      "grain": false,
+      "row_kinds": false,
+      "alias_tables": true,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "biz_113": {
+      "grain": false,
+      "row_kinds": false,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "biz_114": {
+      "grain": true,
+      "row_kinds": false,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "biz_115": {
+      "grain": true,
+      "row_kinds": false,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": true,
+      "adjustment_links": false
+    },
+    "biz_116": {
+      "grain": false,
+      "row_kinds": false,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "biz_117": {
+      "grain": false,
+      "row_kinds": true,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "biz_118": {
+      "grain": false,
+      "row_kinds": true,
+      "alias_tables": true,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "biz_119": {
+      "grain": false,
+      "row_kinds": false,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "biz_120": {
+      "grain": false,
+      "row_kinds": false,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "biz_121": {
+      "grain": false,
+      "row_kinds": true,
+      "alias_tables": true,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "biz_122": {
+      "grain": false,
+      "row_kinds": true,
+      "alias_tables": true,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "biz_123": {
+      "grain": false,
+      "row_kinds": false,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "biz_125": {
+      "grain": true,
+      "row_kinds": false,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "biz_126": {
+      "grain": false,
+      "row_kinds": false,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "biz_127": {
+      "grain": false,
+      "row_kinds": true,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "biz_128": {
+      "grain": false,
+      "row_kinds": true,
+      "alias_tables": true,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "biz_129": {
+      "grain": false,
+      "row_kinds": true,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "biz_130": {
+      "grain": false,
+      "row_kinds": false,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "dev_001": {
+      "grain": false,
+      "row_kinds": true,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "dev_002": {
+      "grain": true,
+      "row_kinds": false,
+      "alias_tables": true,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "dev_003": {
+      "grain": true,
+      "row_kinds": false,
+      "alias_tables": true,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "dev_004": {
+      "grain": false,
+      "row_kinds": true,
+      "alias_tables": true,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "dev_005": {
+      "grain": false,
+      "row_kinds": true,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": true,
+      "adjustment_links": false
+    },
+    "dev_007": {
+      "grain": true,
+      "row_kinds": true,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "dev_008": {
+      "grain": true,
+      "row_kinds": false,
+      "alias_tables": true,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "dev_009": {
+      "grain": true,
+      "row_kinds": false,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "dev_010": {
+      "grain": false,
+      "row_kinds": true,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "dev_011": {
+      "grain": true,
+      "row_kinds": true,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "dev_012": {
+      "grain": false,
+      "row_kinds": false,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "dev_013": {
+      "grain": false,
+      "row_kinds": false,
+      "alias_tables": false,
+      "multi_value_columns": false,
+      "composite_columns": false,
+      "adjustment_links": false
+    },
+    "dev_014": {
+      "grain": false,
+      "row_kinds": false,
+      "alias_tables": false,
+      "multi_value_columns": true,
+      "composite_columns": false,
+      "adjustment_links": false
+    }
+  },
+  "cloud": [
+    "biz_124",
+    "dev_006"
+  ],
+  "replayed_shops": [
+    "biz_101",
+    "biz_102",
+    "biz_103",
+    "biz_104",
+    "biz_105",
+    "biz_106",
+    "biz_107",
+    "biz_108",
+    "biz_109",
+    "biz_110",
+    "biz_111",
+    "biz_112",
+    "biz_113",
+    "biz_114",
+    "biz_115",
+    "biz_116",
+    "biz_117",
+    "biz_118",
+    "biz_121",
+    "biz_122",
+    "biz_125",
+    "biz_126",
+    "biz_127",
+    "biz_128",
+    "biz_129",
+    "biz_130"
+  ]
+}

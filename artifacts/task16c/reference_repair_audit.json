@@ -1,0 +1,195 @@
+{
+  "biz_116": [
+    {
+      "section": "grain",
+      "entry": {
+        "grain": {
+          "Bao_cao_ban_hang.xlsx::So_chi_tiet_ban_hang_union": {
+            "x_don_gia": {
+              "evidence": "",
+              "grain": "line",
+              "key": [
+                "order_id",
+                "x_ten_hang_hoa",
+                "x_don_vi_tinh"
+              ],
+              "revenue": false
+            }
+          }
+        }
+      },
+      "accepted": false,
+      "reason": "Unknown convention reference: Bao_cao_ban_hang.xlsx::So_chi_tiet_ban_hang_union: {'x_don_gia': Grain(evidence='', grain='line', key=['order_id', 'x_ten_hang_hoa', 'x_don_vi_tinh'], revenue=False)}"
+    },
+    {
+      "section": "grain",
+      "entry": {
+        "grain": {
+          "Bao_cao_ban_hang.xlsx::So_chi_tiet_ban_hang_union": {
+            "x_don_vi_tinh": {
+              "evidence": "",
+              "grain": "line",
+              "key": [
+                "order_id",
+                "x_ten_hang_hoa",
+                "x_don_vi_tinh"
+              ],
+              "revenue": false
+            }
+          }
+        }
+      },
+      "accepted": false,
+      "reason": "Unknown convention reference: Bao_cao_ban_hang.xlsx::So_chi_tiet_ban_hang_union: {'x_don_vi_tinh': Grain(evidence='', grain='line', key=['order_id', 'x_ten_hang_hoa', 'x_don_vi_tinh'], revenue=False)}"
+    },
+    {
+      "section": "grain",
+      "entry": {
+        "grain": {
+          "Bao_cao_ban_hang.xlsx::So_chi_tiet_ban_hang_union": {
+            "x_so_luong": {
+              "evidence": "",
+              "grain": "line",
+              "key": [
+                "order_id",
+                "x_ten_hang_hoa",
+                "x_don_vi_tinh"
+              ],
+              "revenue": false
+            }
+          }
+        }
+      },
+      "accepted": false,
+      "reason": "Unknown convention reference: Bao_cao_ban_hang.xlsx::So_chi_tiet_ban_hang_union: {'x_so_luong': Grain(evidence='', grain='line', key=['order_id', 'x_ten_hang_hoa', 'x_don_vi_tinh'], revenue=False)}"
+    },
+    {
+      "section": "grain",
+      "entry": {
+        "grain": {
+          "Bao_cao_ban_hang.xlsx::So_chi_tiet_ban_hang_union": {
+            "x_so_luong_quy_doi": {
+              "evidence": "",
+              "grain": "line",
+              "key": [
+                "order_id",
+                "x_ten_hang_hoa",
+                "x_don_vi_tinh"
+              ],
+              "revenue": false
+            }
+          }
+        }
+      },
+      "accepted": false,
+      "reason": "Unknown convention reference: Bao_cao_ban_hang.xlsx::So_chi_tiet_ban_hang_union: {'x_so_luong_quy_doi': Grain(evidence='', grain='line', key=['order_id', 'x_ten_hang_hoa', 'x_don_vi_tinh'], revenue=False)}"
+    },
+    {
+      "section": "grain",
+      "entry": {
+        "grain": {
+          "Bao_cao_ban_hang.xlsx::So_chi_tiet_ban_hang_union": {
+            "x_ten_hang_hoa": {
+              "evidence": "",
+              "grain": "line",
+              "key": [
+                "order_id",
+                "x_ten_hang_hoa",
+                "x_don_vi_tinh"
+              ],
+              "revenue": false
+            }
+          }
+        }
+      },
+      "accepted": false,
+      "reason": "Unknown convention reference: Bao_cao_ban_hang.xlsx::So_chi_tiet_ban_hang_union: {'x_ten_hang_hoa': Grain(evidence='', grain='line', key=['order_id', 'x_ten_hang_hoa', 'x_don_vi_tinh'], revenue=False)}"
+    }
+  ],
+  "biz_117": [
+    {
+      "section": "alias_tables",
+      "entry": {
+        "alias_tables": [
+          {
+            "evidence": "",
+            "table": "lines",
+            "alias_column": "x_gio",
+            "canonical_column": "x_gio",
+            "target_table": "lines",
+            "join_column": "order_id",
+            "category_column": null,
+            "target_category_column": "x_gio"
+          }
+        ]
+      },
+      "accepted": false,
+      "reason": "Unknown convention reference: lines: ['x_gio', 'x_gio']"
+    },
+    {
+      "section": "composite_columns",
+      "entry": {
+        "composite_columns": {
+          "lines": {
+            "x_gio": {
+              "evidence": "",
+              "pattern": "^([0-9]{1,2}/[0-9]{1,2}/[0-9]{4})$",
+              "components": [
+                "order_date"
+              ]
+            }
+          }
+        }
+      },
+      "accepted": false,
+      "reason": "Unknown convention reference: lines: {'x_gio': Composite(evidence='', pattern='^([0-9]{1,2}/[0-9]{1,2}/[0-9]{4})$', components=['order_date'])}"
+    }
+  ],
+  "biz_118": [
+    {
+      "section": "grain",
+      "entry": {
+        "grain": {
+          "lines": {
+            "line_amount": {
+              "evidence": "",
+              "grain": "line",
+              "key": [
+                "order_id",
+                "product_name",
+                "qty",
+                "qty_base",
+                "unit",
+                "unit_price",
+                "x_khach_hang",
+                "x_ngay"
+              ],
+              "revenue": true
+            }
+          }
+        }
+      },
+      "accepted": false,
+      "reason": "Unknown convention reference: lines: ['order_id', 'product_name', 'qty', 'qty_base', 'unit', 'unit_price', 'x_khach_hang', 'x_ngay']"
+    }
+  ],
+  "dev_004": [
+    {
+      "section": "multi_value_columns",
+      "entry": {
+        "multi_value_columns": {
+          "lines": {
+            "x_gio": {
+              "evidence": "",
+              "separator": ".",
+              "meaning": "Date and time in Excel format",
+              "amount_allocation": "unspecified"
+            }
+          }
+        }
+      },
+      "accepted": false,
+      "reason": "Unknown convention reference: lines: {'x_gio': MultiValue(evidence='', separator='.', meaning='Date and time in Excel format', amount_allocation='unspecified')}"
+    }
+  ]
+}

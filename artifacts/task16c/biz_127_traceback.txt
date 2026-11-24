@@ -1,0 +1,9 @@
+Traceback (most recent call last):
+  File "<stdin>", line 12, in <module>
+  File "/home/kvgkvg/Documents/ZAIC/datamate/canon/validate.py", line 36, in validate
+    add('order_id_present', ids.sum(), len(orders), table='orders')
+    ~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/kvgkvg/Documents/ZAIC/datamate/canon/validate.py", line 17, in add
+    checks.append(dict(name=name, table=table, matched=int(matched), total=int(total), ratio=ratio,
+                                                       ~~~^^^^^^^^^
+ValueError: invalid literal for int() with base 10: ''

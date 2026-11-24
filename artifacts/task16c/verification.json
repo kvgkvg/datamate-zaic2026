@@ -1,0 +1,85 @@
+{
+  "runs": {
+    "ablate_adjustment_links": {
+      "samples": 30000,
+      "complete_unique_ids": true,
+      "specs_byte_identical": true
+    },
+    "ablate_alias_tables": {
+      "samples": 30000,
+      "complete_unique_ids": true,
+      "specs_byte_identical": true
+    },
+    "ablate_composite_columns": {
+      "samples": 30000,
+      "complete_unique_ids": true,
+      "specs_byte_identical": true
+    },
+    "ablate_grain": {
+      "samples": 30000,
+      "complete_unique_ids": true,
+      "specs_byte_identical": true
+    },
+    "ablate_multi_value_columns": {
+      "samples": 30000,
+      "complete_unique_ids": true,
+      "specs_byte_identical": true
+    },
+    "ablate_row_kinds": {
+      "samples": 30000,
+      "complete_unique_ids": true,
+      "specs_byte_identical": true
+    },
+    "gated_all": {
+      "samples": 30000,
+      "complete_unique_ids": true,
+      "specs_byte_identical": true
+    },
+    "only_alias_tables": {
+      "samples": 30000,
+      "complete_unique_ids": true,
+      "specs_byte_identical": true
+    },
+    "only_composite_columns": {
+      "samples": 30000,
+      "complete_unique_ids": true,
+      "specs_byte_identical": true
+    },
+    "only_grain": {
+      "samples": 30000,
+      "complete_unique_ids": true,
+      "specs_byte_identical": true
+    },
+    "only_row_kinds": {
+      "samples": 30000,
+      "complete_unique_ids": true,
+      "specs_byte_identical": true
+    },
+    "plus_alias_tables_composite_columns": {
+      "samples": 30000,
+      "complete_unique_ids": true,
+      "specs_byte_identical": true
+    },
+    "plus_alias_tables_composite_columns_grain": {
+      "samples": 30000,
+      "complete_unique_ids": true,
+      "specs_byte_identical": true
+    },
+    "plus_alias_tables_composite_columns_grain_row_kinds": {
+      "samples": 30000,
+      "complete_unique_ids": true,
+      "specs_byte_identical": true
+    },
+    "sections_none": {
+      "samples": 30000,
+      "complete_unique_ids": true,
+      "specs_byte_identical": true
+    }
+  },
+  "active_files": 355,
+  "active_sha256_unchanged": true,
+  "tests": 269,
+  "cloud_launched": false,
+  "large_local_rebuilds": [],
+  "specs": "Reused byte-identical train_r4x10 specs; n=10; train LOSO calibration"
+}

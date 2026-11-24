@@ -66,6 +66,7 @@ def local(frame, table, conventions, applied):
                 raise ValueError('Conflicting row-kind rules')
             kinds.loc[mask] = rule.kind
             claimed |= mask
+        frame['_convention_row_claimed'] = claimed
         frame['row_kind'] = kinds
         frame['is_non_goods'] = ~kinds.isin(['goods', 'return'])
         if kinds.eq('return').any():

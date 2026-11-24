@@ -1,0 +1,183 @@
+{
+  "shops": {
+    "biz_101": {
+      "accepted": 0,
+      "rejected": 3
+    },
+    "biz_102": {
+      "accepted": 0,
+      "rejected": 4
+    },
+    "biz_103": {
+      "accepted": 0,
+      "rejected": 7
+    },
+    "biz_104": {
+      "accepted": 0,
+      "rejected": 4
+    },
+    "biz_105": {
+      "accepted": 0,
+      "rejected": 6
+    },
+    "biz_106": {
+      "accepted": 0,
+      "rejected": 9
+    },
+    "biz_107": {
+      "accepted": 0,
+      "rejected": 3
+    },
+    "biz_108": {
+      "accepted": 0,
+      "rejected": 6
+    },
+    "biz_109": {
+      "accepted": 0,
+      "rejected": 10
+    },
+    "biz_110": {
+      "accepted": 0,
+      "rejected": 5
+    },
+    "biz_111": {
+      "accepted": 0,
+      "rejected": 10
+    },
+    "biz_112": {
+      "accepted": 0,
+      "rejected": 5
+    },
+    "biz_113": {
+      "accepted": 0,
+      "rejected": 3
+    },
+    "biz_114": {
+      "accepted": 0,
+      "rejected": 3
+    },
+    "biz_115": {
+      "accepted": 0,
+      "rejected": 7
+    },
+    "biz_116": {
+      "accepted": 0,
+      "rejected": 5
+    },
+    "biz_117": {
+      "accepted": 0,
+      "rejected": 13
+    },
+    "biz_118": {
+      "accepted": 0,
+      "rejected": 6
+    },
+    "biz_119": {
+      "accepted": 0,
+      "rejected": 0
+    },
+    "biz_120": {
+      "accepted": 0,
+      "rejected": 0
+    },
+    "biz_121": {
+      "accepted": 0,
+      "rejected": 7
+    },
+    "biz_122": {
+      "accepted": 0,
+      "rejected": 10
+    },
+    "biz_123": {
+      "accepted": 0,
+      "rejected": 0
+    },
+    "biz_124": {
+      "accepted": 0,
+      "rejected": 10
+    },
+    "biz_125": {
+      "accepted": 0,
+      "rejected": 3
+    },
+    "biz_126": {
+      "accepted": 0,
+      "rejected": 4
+    },
+    "biz_127": {
+      "accepted": 0,
+      "rejected": 9
+    },
+    "biz_128": {
+      "accepted": 0,
+      "rejected": 8
+    },
+    "biz_129": {
+      "accepted": 0,
+      "rejected": 8
+    },
+    "biz_130": {
+      "accepted": 0,
+      "rejected": 2
+    },
+    "dev_001": {
+      "accepted": 0,
+      "rejected": 3
+    },
+    "dev_002": {
+      "accepted": 0,
+      "rejected": 7
+    },
+    "dev_003": {
+      "accepted": 0,
+      "rejected": 10
+    },
+    "dev_004": {
+      "accepted": 0,
+      "rejected": 15
+    },
+    "dev_005": {
+      "accepted": 0,
+      "rejected": 10
+    },
+    "dev_006": {
+      "accepted": 0,
+      "rejected": 0
+    },
+    "dev_007": {
+      "accepted": 0,
+      "rejected": 10
+    },
+    "dev_008": {
+      "accepted": 0,
+      "rejected": 14
+    },
+    "dev_009": {
+      "accepted": 0,
+      "rejected": 6
+    },
+    "dev_010": {
+      "accepted": 0,
+      "rejected": 12
+    },
+    "dev_011": {
+      "accepted": 0,
+      "rejected": 6
+    },
+    "dev_012": {
+      "accepted": 0,
+      "rejected": 0
+    },
+    "dev_013": {
+      "accepted": 0,
+      "rejected": 5
+    },
+    "dev_014": {
+      "accepted": 0,
+      "rejected": 8
+    }
+  },
+  "accepted": 0,
+  "rejected": 276,
+  "scope": "README evidence gate only; no raw data loaded; existing data-only experiment is separate"
+}

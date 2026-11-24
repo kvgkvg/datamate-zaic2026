@@ -32,7 +32,7 @@ def validate(profile, tables, diagnostics):
         status = orders.get('status', pd.Series(None, index=orders.index, dtype=object))
         ok = status.isin(['completed', 'cancelled', 'returned', 'delivering'])
         add('status_coverage', ok.sum(), len(orders), table='orders', threshold=.95, blocking=True, examples=sample(orders.loc[~ok]))
-        ids = orders.get('order_id', pd.Series(None, index=orders.index, dtype=object)).map(present)
+        ids = orders.get('order_id', pd.Series(None, index=orders.index, dtype=object)).map(present).astype(bool)
         add('order_id_present', ids.sum(), len(orders), table='orders')
     add('order_header_conflicts', int(diagnostics.get('order_conflicts', 0) == 0), 1, table='orders',
         examples=[{'conflicting_fields': diagnostics.get('order_conflicts', 0)}])
@@ -50,7 +50,7 @@ def validate(profile, tables, diagnostics):
                           or 'unit_conversions' in tables),
             examples=sample(lines.loc[goods & ~available]))
         if orders is not None and 'order_id' in lines and 'order_id' in orders:
-            ok = lines['order_id'].isin(orders['order_id']) & lines['order_id'].map(present)
+            ok = lines['order_id'].isin(orders['order_id']) & lines['order_id'].map(present).astype(bool)
             add('join:lines->orders', ok.sum(), len(lines), table='lines', examples=sample(lines.loc[~ok]))
             if 'goods_total' in orders and 'line_amount' in lines:
                 sums = lines.loc[goods].groupby('order_id')['line_amount'].sum(min_count=1)
@@ -82,6 +82,7 @@ def validate(profile, tables, diagnostics):
             add('date_range:' + column, ok.sum(), dates.notna().sum(), table=role,
                 examples=sample(frame.loc[dates.notna() & ~ok]))
     return dict(shop=profile.shop, passed=all(c['passed'] or not c['blocking'] for c in checks),
+                convention_decisions=profile.convention_decisions,
                 warnings=diagnostics.get('warnings', []) + [dict(kind='validation', check=c['name'], ratio=c['ratio'])
                     for c in checks if not c['passed'] and not c['blocking']], repair_rounds=profile.repair_rounds, duplicate_lines_removed=diagnostics['duplicate_lines_removed'], checks=checks)
 
@@ -103,5 +104,9 @@ def write_report(report, path):
                      f'{">" if check["strict"] else ">="} {check["threshold"]} | {result} |')
         if check['passed'] is False and check['examples']:
             lines += ['', '```json', json.dumps(check['examples'], ensure_ascii=False, default=json_default, indent=2), '```', '']
+    if report.get('convention_decisions'):
+        lines += ['', '## Convention gate decisions', '']
+        for decision in report['convention_decisions']:
+            lines.append(f"- {decision['section']}: {'ACCEPT' if decision['accepted'] else 'REJECT'} — {decision['reason']}")
     path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
     path.with_suffix('.json').write_text(json.dumps(report, ensure_ascii=False, default=json_default, indent=2) + '\n', encoding='utf-8')

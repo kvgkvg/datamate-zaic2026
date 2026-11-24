@@ -1,0 +1,10 @@
+{
+  "shops": 44,
+  "requests": 88,
+  "choices": 176,
+  "source": "artifacts/profiler/F/requests.jsonl",
+  "source_sha256": "6c0f26b62670d09524316f17e8ce5e00b18565bed24871b99e5498165d0e7789",
+  "prepared_sha256": "754e5ba81de176cfe250e1f2b8190554cee84991bf26c58d268c8d0b900fb6fa",
+  "contexts": "Existing bounded Stage F source samples; no raw shops loaded during preparation.",
+  "launched": false
+}

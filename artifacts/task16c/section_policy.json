@@ -1,0 +1,9 @@
+{
+  "enabled_sections": [
+    "alias_tables",
+    "composite_columns",
+    "grain",
+    "row_kinds"
+  ],
+  "train_oof_pa": 0.6673333333333333
+}

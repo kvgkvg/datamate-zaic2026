@@ -9,8 +9,16 @@ import unittest
 from canon.convention_io import collect_sample, column_inventory, request_schema
 from canon.conventions import validate_references
 from canon.profile import Conventions, Profile
-from canon.profiler import collect_stage, requests_for
+from canon.profiler import collect_stage as real_collect_stage, requests_for
+from unittest.mock import patch
 from llm.batch import prepare, write_jsonl
+
+
+def collect_stage(requests, responses, profiles, inventories):
+    """Voting tests isolate gates; test_task16c exercises real gate integration."""
+    inventories = {s:dict(readme='Ticket ID Item Money Job names',split='train',sources=[]) for s in profiles}
+    with patch('canon.evidence.verify_span'), patch('canon.evidence.data_reason',return_value='synthetic gate'), patch('canon.evidence.mapped_frames',return_value={}), patch('canon.profiler.read_shop',return_value={}):
+        return real_collect_stage(requests,responses,profiles,inventories)
 
 
 def profile():
@@ -30,12 +38,15 @@ def context(p):
 
 
 def wire():
-    return dict(grain=[dict(table='sales', column='line_amount', grain='order', key_columns=['order_id'], revenue=True)],
+    result = dict(grain=[dict(table='sales', column='line_amount', grain='order', key_columns=['order_id'], revenue=True)],
         row_kinds=[dict(table='sales', kind='fee', patterns=[dict(column='product_name', pattern='^Shipping$')],
                         inherit_key=['order_id'], inherit_fields=['line_amount'])],
         alias_tables=[], multi_value_columns=[dict(table='sales',column='x_tasks',separator=';',meaning='jobs',amount_allocation='unspecified')],
         composite_columns=[dict(table='sales',column='product_name',pattern=r'^(.+) / (.+)$',components=['base','size'])],
         adjustment_links=[])
+    for entries in result.values():
+        for entry in entries: entry['evidence'] = 'Ticket ID Item Money Job names'
+    return result
 
 
 def schema_accepts(value, schema, root=None):
@@ -71,9 +82,9 @@ class StageFTests(unittest.TestCase):
         self.assertEqual(result['row_kinds']['sales'][0]['patterns'],{'product_name':'^Shipping$'})
         # Exercise nonempty cross-table sections too (self join is sufficient).
         data['alias_tables']=[dict(table='sales',alias_column='product_name',canonical_column='product_name',
-            target_table='sales',join_column='product_name',category_column=None,target_category_column='category')]
+            evidence='Item',target_table='sales',join_column='product_name',category_column=None,target_category_column='category')]
         data['adjustment_links']=[dict(table='sales',key=['order_id'],amount_column='line_amount',target_table='sales',
-            target_key=['order_id'],target_column='line_amount',already_net=True,operation='subtract')]
+            evidence='Ticket ID Money',target_key=['order_id'],target_column='line_amount',already_net=True,operation='subtract')]
         self.assertTrue(schema_accepts(data,schema))
         self.assertFalse(collect_sample(data,p)[1])
         requests=list(requests_for('synthetic','F','',c))

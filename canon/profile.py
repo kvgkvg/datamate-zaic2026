@@ -116,6 +116,7 @@ class DateRange(Contract):
 
 
 class Grain(Contract):
+    evidence: str = ""
     grain: Literal['line', 'order', 'ticket', 'ledger_event'] = 'line'
     key: list[str] = Field(default_factory=list)
     revenue: bool = False  # Explicit README designation of the revenue amount.
@@ -128,6 +129,7 @@ class Grain(Contract):
 
 
 class RowKind(Contract):
+    evidence: str = ""
     kind: Literal['goods', 'adjustment', 'fee', 'return', 'note-total-header']
     patterns: dict[str, str] = Field(min_length=1)
     inherit_key: list[str] = Field(default_factory=list)
@@ -135,6 +137,7 @@ class RowKind(Contract):
 
 
 class AliasTable(Contract):
+    evidence: str = ""
     table: str
     alias_column: str
     canonical_column: str
@@ -145,17 +148,20 @@ class AliasTable(Contract):
 
 
 class MultiValue(Contract):
+    evidence: str = ""
     separator: str = Field(min_length=1)
     meaning: str
     amount_allocation: Literal['unspecified', 'equal'] = 'unspecified'
 
 
 class Composite(Contract):
+    evidence: str = ""
     pattern: str
     components: list[str] = Field(min_length=1)
 
 
 class AdjustmentLink(Contract):
+    evidence: str = ""
     table: str
     key: list[str] = Field(min_length=1)
     amount_column: str
@@ -213,6 +219,7 @@ class Profile(Contract):
     affected_c: list[str] = Field(default_factory=list)
     extra_columns: dict[str, dict[str, str]] = Field(default_factory=dict)
     conventions: Conventions = Field(default_factory=Conventions)
+    convention_decisions: list[dict] = Field(default_factory=list)
 
 
 class Roles(Contract):

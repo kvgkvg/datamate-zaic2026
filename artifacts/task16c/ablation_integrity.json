@@ -1,0 +1,44 @@
+{
+  "ablate_adjustment_links": {
+    "samples": 30000,
+    "unique_ids": true,
+    "complete": true,
+    "specs_byte_identical": true,
+    "specs_sha256": "588af678adaad104de32bf21fba3900b1d22c6b64ddae3658766e7ef89f096e0"
+  },
+  "ablate_alias_tables": {
+    "samples": 30000,
+    "unique_ids": true,
+    "complete": true,
+    "specs_byte_identical": true,
+    "specs_sha256": "588af678adaad104de32bf21fba3900b1d22c6b64ddae3658766e7ef89f096e0"
+  },
+  "ablate_composite_columns": {
+    "samples": 30000,
+    "unique_ids": true,
+    "complete": true,
+    "specs_byte_identical": true,
+    "specs_sha256": "588af678adaad104de32bf21fba3900b1d22c6b64ddae3658766e7ef89f096e0"
+  },
+  "ablate_grain": {
+    "samples": 30000,
+    "unique_ids": true,
+    "complete": true,
+    "specs_byte_identical": true,
+    "specs_sha256": "588af678adaad104de32bf21fba3900b1d22c6b64ddae3658766e7ef89f096e0"
+  },
+  "ablate_multi_value_columns": {
+    "samples": 30000,
+    "unique_ids": true,
+    "complete": true,
+    "specs_byte_identical": true,
+    "specs_sha256": "588af678adaad104de32bf21fba3900b1d22c6b64ddae3658766e7ef89f096e0"
+  },
+  "ablate_row_kinds": {
+    "samples": 30000,
+    "unique_ids": true,
+    "complete": true,
+    "specs_byte_identical": true,
+    "specs_sha256": "588af678adaad104de32bf21fba3900b1d22c6b64ddae3658766e7ef89f096e0"
+  }
+}

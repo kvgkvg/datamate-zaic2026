@@ -714,7 +714,7 @@ def build(profile: Profile | dict, frames: dict[str, pd.DataFrame], *, readme=""
         negative = lines.get('line_amount', pd.Series(float('nan'), index=lines.index)).lt(0)
         flagged = lines.get('is_non_goods', pd.Series(False, index=lines.index)).eq(True)
         inferred = flagged | (~matched & (negative | service))
-        lines['is_non_goods'] = inferred.where(lines.get('row_kind', pd.Series(None,index=lines.index)).isna(),
+        lines['is_non_goods'] = inferred.where(~lines.get('_convention_row_claimed', pd.Series(False,index=lines.index)).eq(True),
             ~lines.get('row_kind', pd.Series(None,index=lines.index)).isin(['goods','return']))
     _enrich(tables, 'orders', 'customers', 'customer_id', 'customer_name', 'customer_id', 'name',
             dict(customer_id='customer_id', customer_name='name', customer_phone='phone', customer_group='group'))

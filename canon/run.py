@@ -28,6 +28,8 @@ def main(argv=None):
     stage.add_argument('--data-root', type=Path, default=DATA_ROOT)
     stage.add_argument('--only-affected', action='store_true', help='B/C: upgrade flat profiles and prepare only pending tables')
     stage.add_argument('--only-invalid', action='store_true', help='B: prepare only tables with invalid canonical mapping fields')
+    stage.add_argument('--cloud-data-verification', action='store_true', help='Cloud only: permit full data gates above 300k rows')
+    stage.add_argument('--convention-sections', help='F collection: comma-separated train-selected sections, or none')
     stage.add_argument('--inventory-only', action='store_true', help='C/F: cached column samples only; omit for actual rows/full values')
     stage.add_argument('--launch', action='store_true', help='Explicit network action: push and launch detached')
     stage.add_argument('--collect', action='store_true', help='Ingest local responses.jsonl without network')
@@ -35,6 +37,11 @@ def main(argv=None):
     stage.add_argument('--remote-dir', default='/marimo/work/shop_profiler')
     stage.add_argument('--concurrency', type=int, default=64)
     args = parser.parse_args(argv)
+    if args.convention_sections is not None:
+        from canon.convention_io import SECTIONS
+        enabled = [] if args.convention_sections == 'none' else args.convention_sections.split(',')
+        if args.stage != 'F' or not args.collect or set(enabled) - set(SECTIONS):
+            parser.error('--convention-sections requires F --collect and valid section names or none')
     if args.only_affected and args.stage not in ('B', 'C'):
         parser.error('--only-affected requires B or C')
     if args.only_invalid and (args.stage != 'B' or args.only_affected):
@@ -67,8 +74,19 @@ def main(argv=None):
         if args.pull:
             job = json.loads(responses_path.with_suffix('.job.json').read_text())
             batch.collect(job['remote_out'], responses_path)
-        updated = collect_stage(requests_path, responses_path, profiles, inventories)
+        updated = collect_stage(requests_path, responses_path, profiles, inventories, data_root=args.data_root,
+                                max_data_rows=None if args.cloud_data_verification else 300000)
         for shop, profile in updated.items():
+            if args.stage == 'F':
+                from canon.profile import Conventions
+                if args.convention_sections is not None:
+                    for section in Conventions.model_fields:
+                        if section not in enabled:
+                            if getattr(profile.conventions, section):
+                                profile.convention_decisions.append(dict(section=section, accepted=False, reason='disabled by train-selected section policy'))
+                            setattr(profile.conventions, section, getattr(Conventions(), section))
+                from canon.evidence import write_gate_report
+                write_gate_report(profile, profiles_dir / f'{shop}.conventions.md')
             save_profile(profile, profiles_dir / f'{shop}.json')
         if args.stage == 'repair':
             failed = False

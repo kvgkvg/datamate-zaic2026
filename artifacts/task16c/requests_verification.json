@@ -1,0 +1,11 @@
+{
+  "requests": 88,
+  "choices": 176,
+  "closed_entry_alternatives": 704,
+  "evidence_required": true,
+  "thinking": false,
+  "max_tokens": 4096,
+  "uniqueItems_absent": true,
+  "batch_schema_options_identical": true,
+  "launched": false
+}

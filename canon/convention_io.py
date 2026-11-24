@@ -43,7 +43,7 @@ def request_schema(context):
     if fields:
         ref = all_ref
         keys = arr(ref, maxItems=8)
-        base = dict(table=table_ref)
+        base = dict(table=table_ref, evidence=string)
         for grains in (('line', 'ledger_event'), ('order', 'ticket')):
             alternatives['grain'].append(obj(dict(base, column=ref, grain=enum(grains),
                 key_columns=dict(keys, minItems=1 if 'order' in grains else 0), revenue=boolean)))
@@ -130,7 +130,7 @@ def _entries(section, value):
         yield {section: value}
 
 
-def collect_sample(data, profile):
+def collect_sample(data, profile, *, readme=None, frames=None, decisions=None, reference_profile=None):
     """Salvage independent entries, rejecting ambiguous/malformed declarations.
 
     Returns runtime conventions plus rejected-entry messages for diagnostics.
@@ -139,6 +139,9 @@ def collect_sample(data, profile):
     from canon.conventions import validate_references
     if not isinstance(data, dict):
         raise ValueError('F response must be an object')
+    if reference_profile is None and readme is not None:
+        from canon.repair import repair_profile
+        reference_profile, _ = repair_profile(profile, readme)
     output = Conventions().model_dump()
     rejected = [f'Unknown convention section: {key}' for key in data if key not in SECTIONS]
     for section in SECTIONS:
@@ -146,7 +149,19 @@ def collect_sample(data, profile):
             try:
                 candidate = Conventions.model_validate(part)
                 validate_references(profile, candidate)
+                if reference_profile is not None: validate_references(reference_profile, candidate)
                 value = candidate.model_dump()[section]
+                if readme is not None or frames is not None:
+                    from canon.evidence import verify_span, data_reason
+                    if section in MAPS:
+                        table = next(iter(value)); column = next(iter(value[table])); entry = value[table][column]
+                    elif section == 'row_kinds':
+                        table = next(iter(value)); column = None; entry = value[table][0]
+                    else:
+                        table = value[0]['table']; column = None; entry = value[0]
+                    if readme is not None: verify_span(profile, section, table, column, entry, readme)
+                    reason = data_reason(section, table, column, entry, frames() if callable(frames) else frames, profile) if frames is not None else 'README evidence verified'
+
                 if section in MAPS:
                     for table, columns in value.items():
                         target = output[section].setdefault(table, {})
@@ -158,8 +173,10 @@ def collect_sample(data, profile):
                         output[section].setdefault(table, []).extend(rules)
                 else:
                     output[section].extend(value)
+                if decisions is not None: decisions.append(dict(section=section, entry=part, accepted=True, reason=reason if readme is not None or frames is not None else 'structural validation'))
             except (ValueError, TypeError, KeyError, AttributeError, re.error) as exc:
                 rejected.append(f'{section}: {str(exc).splitlines()[0]}')
+                if decisions is not None: decisions.append(dict(section=section, entry=part, accepted=False, reason=str(exc).splitlines()[0]))
     # A response containing only rejected declarations is unusable, rather than
     # a vote claiming that no conventions exist. Explicit empty objects are valid.
     if rejected and not any(output.values()):
