@@ -40,6 +40,14 @@ def parse_question_sample(row, question):
                               compare_op=cleaned.get('compare_op'),
                               output=SimpleNamespace(type=output.get('type','number')))
     changes = temporal_overrides(adapter,question)
+    # Explicit comparison-family wording owns the structured comparator, just
+    # as temporal evidence owns the main period. Otherwise a stale generated
+    # compare_to silently overrides a correctly tagged last-month baseline.
+    family = explicit_comparison_family(question['question'], adapter.compare_op)
+    if family:
+        if (cleaned.get('compare_to') or {}).get('kind') != family:
+            cleaned['compare_to'] = {'kind': family}
+            changes.append('compare_to:explicit_' + family)
     for field in ('period','compare_period'):
         value = getattr(adapter,field)
         if isinstance(value,PeriodSpec): value = value.model_dump(mode='json',exclude_none=True)
@@ -55,6 +63,14 @@ def parse_question_sample(row, question):
     output['type'] = adapter.output.type
     cleaned['output'] = output
     return QuerySpec.model_validate(cleaned), repairs, changes
+
+
+def explicit_comparison_family(question, compare_op):
+    """Resolve only one unambiguous, explicit same-period family."""
+    families = set(re.findall(r'\bcung ky (thang|nam) truoc\b', fold(normalize(question))))
+    if len(families) == 1 and compare_op in ('diff', 'pct_change', 'ratio'):
+        return 'previous' if 'thang' in families else 'same_period_last_year'
+    return None
 
 
 def phrase_repairs(spec, question):
