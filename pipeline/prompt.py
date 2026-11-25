@@ -217,8 +217,20 @@ def build_messages(question, shop, rulebook, retriever=None, summary=None):
     catalog += '\nCHIỀU: '+', '.join(available_dims(summary))
     system = ('Chỉ xuất một JSON QuerySpec hợp lệ, không tính đáp án, không viết mã. '
               'Xuất JSON compact trên một dòng, không thụt lề hay khoảng trắng ngoài chuỗi. '
-              'outputs và series phải là null trừ khi đáp án là list gồm nhiều giá trị; '
-              'với number/percent/date/string/boolean/table luôn đặt outputs=null, series=null. '
+              'reduction=null trừ khi cần phép giảm tập hợp/nhóm/chuỗi. '
+              'reduction={op:count} đếm phần tử của collection (unsold_items/expiring_lots/out_of_stock_items), output number; '
+              'distinct_by=product để đếm mặt hàng khác nhau trong collection, null để đếm dòng/lô. '
+              'Đếm nhóm thỏa điều kiện: measure là số đo mỗi nhóm, group_by chiều cần đếm, threshold điều kiện tổng hợp, '
+              'reduction={op:count}, output number. Ví dụ đếm khách mua đủ số đơn: order_count, group_by customer; '
+              'đếm mặt hàng có đủ số đơn khác nhau: order_count, group_by product; đếm ngày đạt doanh thu: revenue, group_by day. '
+              'Tỉ lệ nhóm thỏa điều kiện trên tất cả nhóm có phát sinh cùng kỳ/bộ lọc: reduction={op:percent}, output percent; '
+              'không dùng compare_op=share_of_total cho tỉ lệ số nhóm. '
+              'Có phần tử/nhóm nào thỏa điều kiện: reduction={op:any}, output boolean. '
+              'Chuỗi tăng/giảm liên tục: series order asc hoặc outputs theo thời gian, reduction={op:increasing|decreasing}, '
+              'output boolean; so sánh nghiêm ngặt mọi cặp liền kề, cần ít nhất hai kỳ. '
+              'Không kết hợp reduction với rank hoặc compare_op/compare_to/compare_period. '
+              'outputs và series phải là null trừ khi đáp án là list gồm nhiều giá trị hoặc reduction increasing/decreasing; '
+              'với number/percent/date/string/table luôn đặt outputs=null, series=null. '
               'CHỈ dùng measure="unanswerable" khi kỳ hoàn toàn ngoài dữ liệu hoặc profile cho thấy '
               'khái niệm không được ghi trong bất cứ nguồn nào. Lỗi engine/chiều chưa hỗ trợ không là thiếu thông tin. '
               'Nếu thiếu dữ liệu cho số đo đã biết, ghi params.capability_measure để engine kiểm chứng; reason không là bằng chứng. '
@@ -254,7 +266,9 @@ def build_messages(question, shop, rulebook, retriever=None, summary=None):
               'Không dùng output percent cho một số tiền/số lượng tuyệt đối. '
               'weekday_average_revenue dùng period.kind=weekday với within là kỳ gốc; '
               'weekday 0=thứ Hai. number/percent là số JSON; boolean true/false; '
-              'date YYYY-MM-DD hoặc YYYY-MM; list có thứ tự; table={columns,rows}.\n' + catalog +
+              'date YYYY-MM-DD hoặc YYYY-MM; list có thứ tự; table={columns,rows}. '
+              'Khi cần danh sách tên từ bảng, output.type=list; output.columns chọn một cột, '
+              'nếu không chọn dùng cột đầu, giữ nguyên thứ tự dòng.\n' + catalog +
               '\nQUY TẮC CỦA SPLIT:\n' + rule_sections(rulebook,summary,question['question']))
     as_of = question['as_of_date']
     examples = retriever.retrieve(question['question'], k=6, exclude_id=question['id'],

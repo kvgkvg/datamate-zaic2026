@@ -71,6 +71,12 @@ class Series(BaseModel):
     order: Literal['asc', 'desc'] = 'asc'
 
 
+class Reduction(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    op: Literal['count', 'any', 'percent', 'increasing', 'decreasing']
+    distinct_by: str | None = Field(None, min_length=1)
+
+
 class QuerySpec(BaseModel):
     model_config = ConfigDict(extra='forbid')
     measure: str
@@ -85,8 +91,43 @@ class QuerySpec(BaseModel):
     output: Output = Field(default_factory=Output)
     outputs: list[ValueOutput] | None = Field(None, min_length=1, max_length=366)
     series: Series | None = None
+    reduction: Reduction | None = None
     entities: list[EntityMention] = Field(default_factory=list)
     params: dict[str,Any] = Field(default_factory=dict)
+
+    @model_validator(mode='after')
+    def validate_reduction(self):
+        r = self.reduction
+        if r is None: return self
+        if self.outputs is not None and self.series is not None:
+            raise ValueError('Choose outputs or series')
+        expected = {'count':'number', 'any':'boolean', 'percent':'percent',
+                    'increasing':'boolean', 'decreasing':'boolean'}[r.op]
+        if self.output.type != expected:
+            raise ValueError('Reduction output must be '+expected)
+        if self.rank or self.compare_op or self.compare_to or self.compare_period:
+            raise ValueError('Reduction cannot combine with ranking or comparison')
+        sequence = self.outputs is not None or self.series is not None
+        if r.op in ('increasing', 'decreasing'):
+            if not sequence or self.group_by or self.threshold or r.distinct_by:
+                raise ValueError('Monotonicity requires only an ordered scalar sequence')
+            if self.series and self.series.order != 'asc':
+                raise ValueError('Monotonicity series must be chronological')
+        elif sequence:
+            raise ValueError('Count/any/percent require groups or a collection measure')
+        elif r.op == 'percent' and (not self.group_by or not self.threshold):
+            raise ValueError('Percent reduction requires groups and an aggregate threshold')
+        elif not self.group_by:
+            m = REGISTRY.get(self.measure)
+            if not m or m.default_aggregation != 'list' or m.output_kind != 'name':
+                raise ValueError('Reduction requires a collection-valued measure')
+        if self.group_by:
+            m = REGISTRY.get(self.measure)
+            if not m or m.output_kind not in ('money', 'count', 'qty', 'percent') or m.default_aggregation == 'list':
+                raise ValueError('Group reduction requires a scalar numeric measure')
+        if r.distinct_by and (self.group_by or r.op not in ('count', 'any')):
+            raise ValueError('distinct_by is only for collection count/any')
+        return self
 
 
 @dataclass
@@ -231,6 +272,35 @@ def format_value(value, output_type, kind='qty'):
     raise Unanswerable(f'Giá trị không định dạng được: {type(value).__name__}')
 
 
+def table_to_list(value, columns=()):
+    """Project an existing table column in row order, without synthesizing values."""
+    if not isinstance(value, dict) or set(value) != {'columns', 'rows'}:
+        return value
+    available, rows = value['columns'], value['rows']
+    if not isinstance(available,list) or not all(isinstance(c,str) for c in available) or not isinstance(rows,list):
+        raise Abstain('Invalid table shape')
+    if not available or len(set(available)) != len(available):
+        raise Abstain('Invalid table columns')
+    if len(columns) > 1: raise Abstain('List projection requires one column')
+    column = columns[0] if columns else available[0]
+    if column not in available: raise Abstain('Unknown list projection column')
+    i = available.index(column)
+    if any(not isinstance(row, list) or len(row) != len(available) for row in rows):
+        raise Abstain('Invalid table rows')
+    return [row[i] for row in rows]
+
+
+def reduce_collection(value, reduction):
+    if not isinstance(value, list): raise Abstain('Reduction requires collection rows')
+    if reduction.distinct_by:
+        field = reduction.distinct_by
+        if any(not isinstance(r, dict) or r.get(field) is None for r in value):
+            raise Abstain('Missing distinct_by field')
+        try: value = {r[field] for r in value}
+        except TypeError: raise Abstain('distinct_by requires scalar keys')
+    return bool(value) if reduction.op == 'any' else len(value)
+
+
 def _label(shop,dim,key):
     if dim in ('product','product_id','product_name'): return shop.product(key).get('name') or key
     if dim in ('customer','customer_id'):
@@ -308,6 +378,7 @@ def execute(shop, spec, *, calendar_path=None):
             for output in outputs:
                 child = q.model_copy(deep=True)
                 child.outputs = child.series = None
+                child.reduction = None
                 child.measure = output.measure
                 child.period = output.period or q.period
                 child.filters += output.filters
@@ -315,7 +386,12 @@ def execute(shop, spec, *, calendar_path=None):
                 result = execute(shop, child, calendar_path=calendar_path)
                 if not isinstance(result, Result): return result
                 children.append(result)
-            return Result([r.value for r in children], 'list', {
+            values = [r.value for r in children]
+            if q.reduction:
+                if len(values) < 2: raise Abstain('Monotonicity requires at least two values')
+                values = all(b > a if q.reduction.op == 'increasing' else b < a
+                             for a,b in zip(values, values[1:]))
+            return Result(values, q.output.type if q.reduction else 'list', {
                 'repairs': repairs,
                 'convention_dependency': any(r.evidence.get('convention_dependency') for r in children),
                 'conventions': [c for r in children for c in r.evidence.get('conventions',[])],
@@ -342,7 +418,7 @@ def execute(shop, spec, *, calendar_path=None):
                 if missing: return Abstain('Thiếu khả năng chưa chứng minh thiếu nguồn: '+', '.join(missing), 'engine_gap')
             return Abstain('LLM unanswerable chưa được kiểm chứng', 'unverified_unanswerable')
         if q.measure not in REGISTRY: raise Abstain(f'Số đo chưa định nghĩa: {q.measure}', 'unsupported_measure')
-        if q.output.type == 'percent' and not q.compare_op and REGISTRY[q.measure].output_kind != 'percent':
+        if q.output.type == 'percent' and not q.compare_op and not q.reduction and REGISTRY[q.measure].output_kind != 'percent':
             raise Abstain('Phần trăm thiếu phép so sánh hoặc tỉ trọng')
         p=resolve(q.period,shop.as_of,shop.data_start,shop.data_end,calendar_path)
         filters=list(q.filters); resolved=[]
@@ -453,9 +529,14 @@ def execute(shop, spec, *, calendar_path=None):
                 entries.append((g,value,score,ff))
             entries.sort(key=lambda e:tuple(str(v) for v in e[0]))
             entries.sort(key=lambda e:e[2],reverse=False if q.rank and q.rank.by == 'code' else (not q.rank or q.rank.order=='desc') if not collection_measure or q.rank and q.rank.by else False)
+            population = len(groups)
             if q.rank and q.rank.k: entries=entries[:q.rank.k]
             labels=lambda e:[_label(shop,d,v) for d,v in zip(q.group_by,e[0])]
-            if q.output.type=='table':
+            if q.reduction:
+                value = (100*divide(len(entries), population) if q.reduction.op == 'percent' else
+                         bool(entries) if q.reduction.op == 'any' else len(entries))
+                value = format_value(value, q.output.type, 'percent' if q.reduction.op == 'percent' else 'count')
+            elif q.output.type=='table':
                 cols=q.output.columns or q.group_by+[q.measure]
                 measures=cols[len(q.group_by):]
                 table=[]
@@ -480,6 +561,9 @@ def execute(shop, spec, *, calendar_path=None):
                 if isinstance(value,list):
                     value=[r for r in value if q.threshold.comparator.test(r.get(q.measure,r.get('qty_base')),q.threshold.value)]
                 else: value=q.threshold.comparator.test(value,q.threshold.value)
+            if q.reduction:
+                value = reduce_collection(value, q.reduction)
+                value_kind = 'count'
             if isinstance(value,list) and value and isinstance(value[0],dict):
                 value.sort(key=lambda r:str(r.get('product') or r.get('lot_id') or r.get('name')))
                 if any(r.get('expiry') for r in value): value.sort(key=lambda r:day(r['expiry']))
@@ -505,6 +589,7 @@ def execute(shop, spec, *, calendar_path=None):
             if q.output.type == 'string' and isinstance(value, list) and len(value) == 1:
                 value = value[0]
             value=format_value(value,q.output.type,value_kind)
+        if q.output.type == 'list': value = table_to_list(value, q.output.columns)
         if q.output.type=='boolean' and not isinstance(value,bool): raise Abstain('Cần ngưỡng hoặc điều kiện boolean')
         if q.output.type=='string' and not isinstance(value,str): raise Abstain('Kết quả không phải một tên')
         if q.output.type in ('number','percent') and (isinstance(value,bool) or not isinstance(value,(int,float))):

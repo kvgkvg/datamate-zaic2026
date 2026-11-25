@@ -63,6 +63,9 @@ def canonicalize_multi(raw):
     def visit(plan, path):
         if not isinstance(plan, dict): return deepcopy(plan)
         plan = deepcopy(plan)
+        # Explicit reductions own their shape. Do not resolve incompatible
+        # fields or discard sequences before strict QuerySpec validation.
+        if plan.get('reduction') is not None: return plan
         outputs, series = plan.get('outputs'), plan.get('series')
         if outputs is not None and series is not None:
             use_series = isinstance(series, dict) and series.get('unit') and series.get('count')
@@ -107,6 +110,8 @@ def repair_spec(raw):
             props = node['properties']; output = {}
             for key, item in value.items():
                 if key not in props:
+                    if node.get('title') == 'Reduction':
+                        raise ValueError('Unknown reduction field: '+key)
                     changes.append(path+'.'+key+':drop_unknown'); continue
                 # Nullable schema defaults must still validate as the original type.
                 prop = props[key]
@@ -189,7 +194,7 @@ def repair_spec(raw):
             output['rank'] = {'k': limit}
             output['params'].pop('limit')
             changes.append('spec.rank:explicit_limit')
-    if measure and not output.get('output'):
+    if measure and not output.get('output') and not output.get('reduction'):
         kind = measure.output_kind
         type_ = ('percent' if output.get('compare_op') in ('pct_change','share_of_total') else
                  'list' if measure.default_aggregation == 'list' else

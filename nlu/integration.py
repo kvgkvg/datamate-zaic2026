@@ -56,7 +56,7 @@ def parse_question_sample(row, question):
         # Structured baseline owns comparison resolution; temporal tagging must
         # not manufacture a second, conflicting baseline.
         cleaned['compare_period'] = None
-    if cleaned.get('outputs') is not None or cleaned.get('series') is not None:
+    if (cleaned.get('outputs') is not None or cleaned.get('series') is not None) and cleaned.get('reduction') is None:
         cleaned['group_by'] = []
         cleaned['rank'] = None
     cleaned['compare_op'] = adapter.compare_op
