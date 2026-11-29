@@ -234,7 +234,12 @@ def worker(args):
             repair_args.worker, repair_args.phase = 'profile', 'repair'
             profile = json.loads((OUT / 'profiles' / f'{args.shop}.json').read_text())
             if not profile.get('repair_rounds'):
-                worker(repair_args)
+                try:
+                    worker(repair_args)
+                except RuntimeError as repair_exc:
+                    # A failed repair request (e.g. prompt over context) must not stop the job.
+                    record_canon_failure(args.shop, RuntimeError(f'{exc}; repair failed: {repair_exc}'))
+                    return
             try:
                 canon_main(['stage', 'build', *base])
             except SystemExit as exc:
