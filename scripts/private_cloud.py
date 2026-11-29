@@ -236,7 +236,7 @@ def worker(args):
             if not profile.get('repair_rounds'):
                 try:
                     worker(repair_args)
-                except RuntimeError as repair_exc:
+                except Exception as repair_exc:
                     # A failed repair request (e.g. prompt over context) must not stop the job.
                     record_canon_failure(args.shop, RuntimeError(f'{exc}; repair failed: {repair_exc}'))
                     return
