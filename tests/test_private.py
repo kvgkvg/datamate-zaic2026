@@ -6,6 +6,7 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from threading import Barrier, Lock
 from unittest.mock import patch
 from unittest.mock import Mock
 
@@ -61,6 +62,115 @@ class PrivateCloudTests(unittest.TestCase):
                 self.assertEqual(processes.call_count, 5)  # canon, gen, exec, vote, submission
                 self.assertEqual(len(list(out.glob('run-before-retry-*/marker'))), 1)
 
+    def test_profile_failures_fallback_and_resume(self):
+        from canon.profile import Profile, Conventions
+        from pipeline.common import write
+        for failed_phase in ('A', 'B', 'C'):
+            with self.subTest(phase=failed_phase), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                out, source = root / 'artifacts/private', root / 'private_test_v2'
+                for shop in ('unsupported', 'fallback'):
+                    (source / 'data' / shop).mkdir(parents=True)
+                    profile = Profile(shop=shop, convention_decisions=[{'old': True}],
+                                      conventions=Conventions(grain={'sales': {'line_amount': {'grain': 'line'}}}))
+                    cloud.atomic_json(out / 'profiles' / f'{shop}.json', profile.model_dump(mode='json'))
+                write(source / 'questions.jsonl', [dict(id=s, business_id=s)
+                                                 for s in ('unsupported', 'fallback')])
+                cloud.atomic_json(out / 'inputs/manifest.json', {'files': {}, 'calibration': {}})
+                calls = []
+
+                def process(command, **kwargs):
+                    stage = command[command.index('--worker') + 1]
+                    shop = command[command.index('--shop') + 1] if '--shop' in command else None
+                    phase = command[command.index('--phase') + 1] if '--phase' in command else stage
+                    calls.append((shop, phase))
+                    failed = (shop, phase) in [('unsupported', failed_phase), ('fallback', 'F')]
+                    if failed:
+                        kwargs['stdout'].write('synthetic context limit exceeded\n')
+                    return Mock(poll=Mock(return_value=int(failed)), returncode=int(failed))
+
+                with patch.object(cloud, 'ROOT', root), patch.object(cloud, 'OUT', out), \
+                        patch.object(cloud, 'RUN', out / 'run'), patch.object(cloud, 'cloud_only'), \
+                        patch.object(cloud, 'source_hash', return_value='source'), \
+                        patch.object(cloud, 'assets', return_value=[{'name': cloud.INPUT_ASSET}]), \
+                        patch.object(cloud, 'download'), patch.object(cloud, 'extract'), \
+                        patch.object(cloud, 'snapshot'), patch('signal.signal'), \
+                        patch.dict('os.environ', {'GH_TOKEN': 'synthetic'}), \
+                        patch('scripts.common.split_folder', return_value=source), \
+                        patch('urllib.request.urlopen', side_effect=lambda *a, **k: io.BytesIO(
+                            b'{"data": [{"id": "qwen3-14b"}]}')), \
+                        patch('subprocess.Popen', side_effect=process), \
+                        patch('sys.stdout', new_callable=io.StringIO), \
+                        patch('sys.argv', ['private_cloud']):
+                    main()
+                    state = json.loads((out / 'state.json').read_text())
+                    self.assertTrue(state['success'])
+                    self.assertIn('context limit', state['profile_failed']['unsupported']['reason'])
+                    self.assertIn('context limit', state['F_fallback']['fallback']['reason'])
+                    self.assertEqual(calls.count(('unsupported', failed_phase)), 2)
+                    self.assertEqual(calls.count(('fallback', 'F')), 2)
+                    self.assertNotIn(('unsupported', 'canon'), calls)
+                    self.assertIn(('fallback', 'canon'), calls)
+                    profile = Profile.model_validate_json((out / 'profiles/fallback.json').read_text())
+                    self.assertEqual(profile.conventions, Conventions())
+                    self.assertEqual(profile.convention_decisions, [])
+                    self.assertTrue((out / 'profiles/fallback.conventions.md').exists())
+                    calls.clear()
+                    main()
+                    self.assertEqual(calls, [])
+
+    def test_profiler_pool_runs_six_shops_and_retries_once(self):
+        barrier, lock = Barrier(6), Lock()
+        calls, completed = {}, {}
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            (out / 'logs').mkdir()
+
+            def process(command, **kwargs):
+                shop = command[command.index('--shop') + 1]
+                with lock:
+                    calls[shop] = calls.get(shop, 0) + 1
+                    attempt = calls[shop]
+                if attempt == 1:
+                    barrier.wait(timeout=5)
+                failed = shop == 'shop0' and attempt == 1
+                return Mock(poll=Mock(return_value=int(failed)), returncode=int(failed))
+
+            stages = [(f'shop{i}/A', ['--worker', 'profile', '--shop', f'shop{i}', '--phase', 'A'])
+                      for i in range(6)]
+            with patch.object(cloud, 'OUT', out), patch('subprocess.Popen', side_effect=process):
+                cloud.run_stages(stages, argparse.Namespace(concurrency=1),
+                                 lambda key, reason: completed.update({key: reason}), lambda: None, workers=6)
+            self.assertEqual(completed, {key: None for key, _ in stages})
+            self.assertEqual(calls['shop0'], 2)
+            self.assertTrue(all(calls[f'shop{i}'] == 1 for i in range(1, 6)))
+
+    def test_identity_excludes_runner_tests_but_preserves_pipeline_code(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ('scripts/private_cloud.py', 'tests/test_synthetic.py', 'pipeline/run.py',
+                         'engine/core.py', 'canon/profiler.py', 'llm/remote_runner.py'):
+                path = root / name
+                path.parent.mkdir(exist_ok=True)
+                path.write_text('original')
+            with patch.object(cloud, 'ROOT', root):
+                original = cloud.source_hash()
+                legacy = cloud.source_hash(legacy_runner=b'original')
+                (root / 'scripts/private_cloud.py').write_text('runner fix')
+                (root / 'tests/test_synthetic.py').write_text('new test')
+                self.assertEqual(cloud.source_hash(), original)
+                previous = dict(source_hash=legacy, input_manifest='inputs')
+                identity = dict(source_hash=original, input_manifest='inputs')
+                with patch('subprocess.check_output', side_effect=[b'revision\n', b'original']):
+                    self.assertTrue(cloud.legacy_identity_matches(previous, identity))
+                for name in ('pipeline/run.py', 'engine/core.py', 'canon/profiler.py', 'llm/remote_runner.py'):
+                    (root / name).write_text('changed')
+                    self.assertNotEqual(cloud.source_hash(), original)
+                    with patch('subprocess.check_output', side_effect=[b'revision\n', b'original']):
+                        self.assertFalse(cloud.legacy_identity_matches(previous, identity))
+                    (root / name).write_text('original')
+                self.assertFalse(cloud.legacy_identity_matches(previous, dict(identity, input_manifest='changed')))
+
     def test_canon_failure_is_recorded_after_one_repair(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -109,7 +219,7 @@ class PrivateCloudTests(unittest.TestCase):
             write(source / 'questions.jsonl', questions)
             (source / 'rulebook.md').write_text('synthetic rules')
             (source / 'calendar.csv').write_text('date\n')
-            cloud.atomic_json(out / 'state.json', {'canon_failed': {'expense': {'reason': 'no sales'}}})
+            cloud.atomic_json(out / 'state.json', {'profile_failed': {'expense': {'reason': 'profile requests failed'}}})
 
             def pipeline(**kwargs):
                 filtered = Path(kwargs['data_root']) / 'private_test_v2'

@@ -5,6 +5,8 @@ No model installation/startup. GH_TOKEN and a ready qwen3-14b vLLM are required.
 Input and checkpoint assets live on release 454238327. See docs/PRIVATE_RUN.md.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from threading import Event
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -39,13 +41,39 @@ def digest(path):
     return h.hexdigest()
 
 
-def source_hash():
+def source_hash(*, legacy_runner=None):
     h = hashlib.sha256()
     for package in ('canon', 'engine', 'io', 'llm', 'nlu', 'pipeline', 'scripts'):
         for path in sorted((ROOT / package).glob('*.py')):
+            runner = path == ROOT / 'scripts/private_cloud.py'
+            if runner and legacy_runner is None:
+                continue
             h.update(str(path.relative_to(ROOT)).encode())
-            h.update(path.read_bytes())
+            h.update(legacy_runner if runner else path.read_bytes())
     return h.hexdigest()
+
+
+def legacy_identity_matches(previous, identity):
+    """Upgrade old checkpoints only if inputs and all retained code still match.
+
+    Old hashes included the runner. Try its Git history against current pipeline
+    code, so an already uploaded checkpoint can resume the first runner fix too.
+    """
+    if previous.get('input_manifest') != identity['input_manifest']:
+        return False
+    try:
+        revisions = subprocess.check_output(
+            ['git', 'log', '--format=%H', '--', 'scripts/private_cloud.py'],
+            cwd=ROOT, stderr=subprocess.DEVNULL).decode().splitlines()
+        for revision in revisions:
+            runner = subprocess.check_output(
+                ['git', 'show', f'{revision}:scripts/private_cloud.py'],
+                cwd=ROOT, stderr=subprocess.DEVNULL)
+            if previous.get('source_hash') == source_hash(legacy_runner=runner):
+                return True
+    except subprocess.CalledProcessError:
+        pass
+    return False
 
 
 def atomic_json(path, value):
@@ -181,7 +209,8 @@ def worker(args):
             from llm.batch import prepare
             prepare(directory / 'requests.jsonl', directory / 'batch')
         state = asyncio.run(run_batch(directory / 'batch', directory / 'responses.jsonl',
-                                      concurrency=args.concurrency, model='qwen3-14b'))
+                                      concurrency=args.concurrency,
+                                      retries=3 if args.phase == 'repair' else 0, model='qwen3-14b'))
         if state['failed']:
             raise RuntimeError('Profiler requests failed; rerun to retry remaining IDs')
         # Do not recollect an already saved single repair if killed just before its marker.
@@ -223,7 +252,8 @@ def worker(args):
         from pipeline.run import run
         from pipeline.common import write
         questions = read_jsonl(source / 'questions.jsonl')
-        failed = json.loads((OUT / 'state.json').read_text()).get('canon_failed', {})
+        state = json.loads((OUT / 'state.json').read_text())
+        failed = {**state.get('canon_failed', {}), **state.get('profile_failed', {})}
         questions = {qid: q for qid, q in questions.items() if q['business_id'] not in failed}
         data_root = source.parent
         if failed:
@@ -254,7 +284,8 @@ def worker(args):
         from pipeline.common import write
         predictions = read_jsonl(RUN / 'pred_private.jsonl')
         questions = read_jsonl(source / 'questions.jsonl')
-        failed = json.loads((OUT / 'state.json').read_text()).get('canon_failed', {})
+        state = json.loads((OUT / 'state.json').read_text())
+        failed = {**state.get('canon_failed', {}), **state.get('profile_failed', {})}
         predictions.update({qid: dict(id=qid, type='abstain') for qid, q in questions.items()
                             if q['business_id'] in failed})
         if set(predictions) != set(questions):
@@ -286,11 +317,77 @@ def record_canon_failure(shop, exc):
     print(f'{shop}: canon_failed: {reason}', flush=True)
 
 
+def profile_fallback(shop, reason, state):
+    from canon.profile import Conventions
+    from canon.profiler import load_profile
+    from canon.evidence import write_gate_report
+    path = OUT / 'profiles' / f'{shop}.json'
+    profile = load_profile(path)
+    profile.conventions = Conventions()
+    profile.convention_decisions = []
+    atomic_json(path, profile.model_dump(mode='json'))
+    write_gate_report(profile, OUT / 'profiles' / f'{shop}.conventions.md')
+    state.setdefault('F_fallback', {})[shop] = dict(reason=reason)
+
+
+def run_stages(stages, args, complete, tick, workers=1):
+    """Only the parent updates state; threads own isolated shop subprocesses."""
+    stop = Event()
+
+    def run_one(key, command):
+        log_path = OUT / 'logs' / (key.replace('/', '_') + '.log')
+        attempts = 2 if command[1] in ('inventory', 'profile') else 1
+        for attempt in range(attempts):
+            if stop.is_set():
+                return 'Interrupted'
+            process = None
+            try:
+                with log_path.open('a') as log:
+                    log.write(f'Attempt {attempt + 1}/{attempts}\n')
+                    log.flush()
+                    process = subprocess.Popen(
+                        [sys.executable, str(Path(__file__).resolve()), *command,
+                         '--concurrency', str(args.concurrency)], cwd=ROOT,
+                        stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                    while process.poll() is None:
+                        if stop.wait(0.2):
+                            return 'Interrupted'
+                if not process.returncode:
+                    return None
+                reason = f'{key} failed ({process.returncode}); {log_path}: ' + log_path.read_text()[-2000:]
+            except Exception as exc:
+                reason = f'{key}: {type(exc).__name__}: {exc}'
+            finally:
+                if process is not None and process.poll() is None:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    try:
+                        process.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait()
+            if stop.is_set():
+                return reason
+        return reason
+
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
+        pending = {pool.submit(run_one, key, command): key for key, command in stages}
+        while pending:
+            tick()
+            done, _ = wait(pending, timeout=2, return_when=FIRST_COMPLETED)
+            for future in done:
+                complete(pending.pop(future), future.result())
+    finally:
+        stop.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
 def failed_summary(state, questions):
     from collections import Counter
     counts = Counter(q['business_id'] for q in questions.values())
-    print(json.dumps({'canon_failed': [dict(shop=shop, question_count=counts[shop], **details)
-          for shop, details in sorted(state.get('canon_failed', {}).items())]}), flush=True)
+    print(json.dumps({kind: [dict(shop=shop, question_count=counts[shop], **details)
+          for shop, details in sorted(state.get(kind, {}).items())]
+          for kind in ('canon_failed', 'profile_failed', 'F_fallback')}), flush=True)
 
 
 def snapshot(kind):
@@ -361,7 +458,9 @@ def main():
     state_path = OUT / 'state.json'
     state = json.loads(state_path.read_text()) if state_path.exists() else dict(identity=identity, completed=[])
     if state['identity'] != identity:
-        raise ValueError('Code or inputs changed; preserve old artifacts and use a fresh run')
+        if not legacy_identity_matches(state['identity'], identity):
+            raise ValueError('Code or inputs changed; preserve old artifacts and use a fresh run')
+        state['identity'] = identity
     if args.retry_canon_failed and state.get('canon_failed'):
         retry = {f'{shop}/canon' for shop in state['canon_failed']}
         state['completed'] = [key for key in state['completed']
@@ -380,7 +479,6 @@ def main():
     if not questions or any(Path(s).name != s or not (source / 'data' / s).is_dir() for s in shops):
         raise ValueError('Invalid questions/shop directories')
     state.update(question_count=len(questions), shops=shops, calibration=manifest['calibration'])
-    process = None
     next_checkpoint = time.monotonic() + args.checkpoint_minutes * 60
     def interrupted(signum, frame):
         raise InterruptedError(f'Received signal {signum}; checkpointing before exit')
@@ -391,42 +489,48 @@ def main():
         if 'qwen3-14b' not in {m['id'] for m in models['data']}:
             raise ValueError('vLLM must expose qwen3-14b')
         (OUT / 'logs').mkdir(parents=True, exist_ok=True)
-        for key, command in steps(shops, state.get('canon_failed', {})):
-            if key in state['completed']:
-                continue
-            state['active'] = key
-            atomic_json(state_path, state)
-            print(f'Running {key}', flush=True)
-            with (OUT / 'logs' / (key.replace('/', '_') + '.log')).open('a') as log:
-                process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), *command,
-                                            '--concurrency', str(args.concurrency)], cwd=ROOT,
-                                           stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-                while process.poll() is None:
-                    if time.monotonic() - started >= args.budget_minutes * 60:
-                        raise TimeoutError('Budget reached; resume in next sandbox')
-                    if time.monotonic() >= next_checkpoint:
-                        snapshot('partial')
-                        next_checkpoint = time.monotonic() + args.checkpoint_minutes * 60
-                    time.sleep(2)
-                if process.returncode:
-                    raise RuntimeError(f'{key} failed ({process.returncode}); inspect logs and resume')
-            process = None
-            if key.endswith('/canon'):
+        def tick():
+            nonlocal next_checkpoint
+            if time.monotonic() - started >= args.budget_minutes * 60:
+                raise TimeoutError('Budget reached; resume in next sandbox')
+            if time.monotonic() >= next_checkpoint:
+                snapshot('partial')
+                next_checkpoint = time.monotonic() + args.checkpoint_minutes * 60
+
+        def complete(key, reason):
+            shop, _, phase = key.partition('/')
+            if reason:
+                if phase == 'F':
+                    profile_fallback(shop, reason, state)
+                elif phase in ('inventory', 'A', 'B', 'C'):
+                    state.setdefault('profile_failed', {})[shop] = dict(reason=reason)
+                else:
+                    raise RuntimeError(reason)
+            if phase == 'canon':
                 state['canon_failed'] = json.loads(state_path.read_text()).get('canon_failed', {})
             state['completed'].append(key)
             atomic_json(state_path, state)
+
+        # Each phase uses six independent shops; canon remains serial for RAM.
+        for phase in ('inventory', 'A', 'B', 'C', 'F', 'canon', 'gen', 'exec', 'vote', 'submission'):
+            failed = {**state.get('canon_failed', {}), **state.get('profile_failed', {})}
+            stages = [(key, command) for key, command in steps(shops, failed)
+                      if key.split('/')[-1] == phase and key not in state['completed']]
+            state['active'] = [key for key, _ in stages]
+            atomic_json(state_path, state)
+            if phase == 'canon':
+                # A canon worker can record failure in state.json. Merge it
+                # before starting the next worker to avoid concurrent writes.
+                for stage in stages:
+                    run_stages([stage], args, complete, tick)
+            else:
+                run_stages(stages, args, complete, tick,
+                           workers=6 if phase in ('inventory', 'A', 'B', 'C', 'F') else 1)
         state.update(success=True, active=None)
     except BaseException as exc:
         state['error'] = f'{type(exc).__name__}: {exc}'
         raise
     finally:
-        if process is not None and process.poll() is None:
-            os.killpg(process.pid, signal.SIGTERM)
-            try:
-                process.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
         atomic_json(state_path, state)
         failed_summary(state, questions)
         snapshot('final')
