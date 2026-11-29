@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -133,8 +134,10 @@ def cloud_only():
         raise SystemExit('Cloud execution requires /marimo/work/zaic/datamate; use --dry-run locally')
 
 
-def steps(shops):
+def steps(shops, canon_failed=()):
     for shop in shops:
+        if shop in canon_failed:
+            continue
         yield f'{shop}/inventory', ['--worker', 'inventory', '--shop', shop]
         for phase in ('A', 'B', 'C', 'F'):
             yield f'{shop}/{phase}', ['--worker', 'profile', '--shop', shop, '--phase', phase]
@@ -200,18 +203,49 @@ def worker(args):
                 raise
             repair_args = argparse.Namespace(**vars(args))
             repair_args.worker, repair_args.phase = 'profile', 'repair'
-            worker(repair_args)
-            canon_main(['stage', 'build', *base])
-        canon_main(['stage', 'validate', *base])
+            profile = json.loads((OUT / 'profiles' / f'{args.shop}.json').read_text())
+            if not profile.get('repair_rounds'):
+                worker(repair_args)
+            try:
+                canon_main(['stage', 'build', *base])
+            except SystemExit as exc:
+                if exc.code in (None, 0):
+                    raise
+                record_canon_failure(args.shop, exc)
+                return
+        try:
+            canon_main(['stage', 'validate', *base])
+        except SystemExit as exc:
+            if exc.code in (None, 0):
+                raise
+            record_canon_failure(args.shop, exc)
     elif args.worker in ('gen', 'exec', 'vote'):
         from pipeline.run import run
+        from pipeline.common import write
+        questions = read_jsonl(source / 'questions.jsonl')
+        failed = json.loads((OUT / 'state.json').read_text()).get('canon_failed', {})
+        questions = {qid: q for qid, q in questions.items() if q['business_id'] not in failed}
+        data_root = source.parent
+        if failed:
+            data_root = OUT / 'pipeline-input'
+            filtered = data_root / source.name
+            filtered.mkdir(parents=True, exist_ok=True)
+            write(filtered / 'questions.jsonl', list(questions.values()))
+            for name in ('rulebook.md', 'calendar.csv'):
+                shutil.copyfile(source / name, filtered / name)
+        if not questions:
+            RUN.mkdir(parents=True, exist_ok=True)
+            name = {'gen': 'specs.jsonl', 'exec': 'exec.jsonl', 'vote': 'pred_private.jsonl'}[args.worker]
+            write(RUN / name, [])
+            return
         run(split='private', stage=args.worker, n=10, thinking='off', workers=1,
             concurrency=args.concurrency, max_tokens=2048, model='qwen3-14b',
+            data_root=data_root,
             run_dir=RUN, canon_dir=OUT / 'canon', profile_dir=OUT / 'profiles',
             bank=OUT / 'inputs/bank.jsonl', calibration=OUT / 'inputs/calib.json')
         if args.worker != 'vote':
             rows = read_jsonl(RUN / ('specs.jsonl' if args.worker == 'gen' else 'exec.jsonl'))
-            expected = set(read_jsonl(source / 'questions.jsonl'))
+            expected = set(questions)
             from collections import Counter
             counts = Counter(row['question_id'] for row in rows.values())
             if set(counts) != expected or any(n != 10 for n in counts.values()):
@@ -220,6 +254,9 @@ def worker(args):
         from pipeline.common import write
         predictions = read_jsonl(RUN / 'pred_private.jsonl')
         questions = read_jsonl(source / 'questions.jsonl')
+        failed = json.loads((OUT / 'state.json').read_text()).get('canon_failed', {})
+        predictions.update({qid: dict(id=qid, type='abstain') for qid, q in questions.items()
+                            if q['business_id'] in failed})
         if set(predictions) != set(questions):
             raise ValueError('Incomplete prediction IDs')
         # Same official format as pred_public.jsonl, stripping internal evidence.
@@ -235,6 +272,25 @@ def worker(args):
             rows.append(row)
         write(OUT / 'submission_private.jsonl', rows)
         write(ROOT / 'submission_private.jsonl', rows)
+
+
+def record_canon_failure(shop, exc):
+    path = OUT / 'state.json'
+    state = json.loads(path.read_text())
+    report = OUT / 'profiles' / f'{shop}.report.json'
+    reason = str(exc)
+    if report.exists():
+        reason += ': ' + report.read_text().strip()
+    state.setdefault('canon_failed', {})[shop] = dict(reason=reason)
+    atomic_json(path, state)
+    print(f'{shop}: canon_failed: {reason}', flush=True)
+
+
+def failed_summary(state, questions):
+    from collections import Counter
+    counts = Counter(q['business_id'] for q in questions.values())
+    print(json.dumps({'canon_failed': [dict(shop=shop, question_count=counts[shop], **details)
+          for shop, details in sorted(state.get('canon_failed', {}).items())]}), flush=True)
 
 
 def snapshot(kind):
@@ -261,6 +317,8 @@ def main():
     parser.add_argument('--checkpoint-minutes', type=float, default=20)
     parser.add_argument('--budget-minutes', type=float, default=50)
     parser.add_argument('--concurrency', type=int, default=32)
+    parser.add_argument('--retry-canon-failed', action='store_true',
+                        help='Retry failed canon shops on resume (preserving the single repair limit)')
     parser.add_argument('--worker', choices=['inventory', 'profile', 'canon', 'gen', 'exec', 'vote', 'submission'], help=argparse.SUPPRESS)
     parser.add_argument('--shop', help=argparse.SUPPRESS)
     parser.add_argument('--phase', help=argparse.SUPPRESS)
@@ -304,6 +362,14 @@ def main():
     state = json.loads(state_path.read_text()) if state_path.exists() else dict(identity=identity, completed=[])
     if state['identity'] != identity:
         raise ValueError('Code or inputs changed; preserve old artifacts and use a fresh run')
+    if args.retry_canon_failed and state.get('canon_failed'):
+        retry = {f'{shop}/canon' for shop in state['canon_failed']}
+        state['completed'] = [key for key in state['completed']
+                              if key not in retry | {'gen', 'exec', 'vote', 'submission'}]
+        # Changed question sets cannot reuse pipeline samples or their input hash.
+        if RUN.exists():
+            RUN.rename(RUN.with_name(f'{RUN.name}-before-retry-{uuid.uuid4().hex[:8]}'))
+        state['canon_failed'] = {}
     state.update(success=False, error=None)
     atomic_json(state_path, state)
     sys.path.insert(0, str(ROOT))
@@ -325,7 +391,7 @@ def main():
         if 'qwen3-14b' not in {m['id'] for m in models['data']}:
             raise ValueError('vLLM must expose qwen3-14b')
         (OUT / 'logs').mkdir(parents=True, exist_ok=True)
-        for key, command in steps(shops):
+        for key, command in steps(shops, state.get('canon_failed', {})):
             if key in state['completed']:
                 continue
             state['active'] = key
@@ -345,6 +411,8 @@ def main():
                 if process.returncode:
                     raise RuntimeError(f'{key} failed ({process.returncode}); inspect logs and resume')
             process = None
+            if key.endswith('/canon'):
+                state['canon_failed'] = json.loads(state_path.read_text()).get('canon_failed', {})
             state['completed'].append(key)
             atomic_json(state_path, state)
         state.update(success=True, active=None)
@@ -360,6 +428,7 @@ def main():
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
         atomic_json(state_path, state)
+        failed_summary(state, questions)
         snapshot('final')
 
 
