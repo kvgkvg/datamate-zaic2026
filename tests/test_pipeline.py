@@ -131,6 +131,25 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(winner['features']['missing_samples'],3)
         self.assertEqual(vote([a,a,b])['features']['sources'],{'model-a':2,'model-b':1})
 
+    def test_private_unlabeled_split_and_restored_file_timestamps(self):
+        import os
+        import shutil
+        shutil.copytree(self.data/'public_test', self.data/'private_test_v2')
+        (self.data/'private_test_v2/rulebook.md').write_text('PRIVATE_RULEBOOK\nDoanh thu')
+        (self.data/'private_test_v2/calendar.csv').write_text('year,start,end\n')
+        with redirect_stdout(StringIO()):
+            folder = self.pipeline('private',thinking='off')
+            self.assertEqual(read(folder/'pred_private.jsonl')[0]['answer'],100)
+            self.assertTrue(all('PRIVATE_RULEBOOK' in str(c['messages']) for c in self.calls))
+            self.assertTrue(all(not c['extra']['chat_template_kwargs']['enable_thinking'] for c in self.calls))
+            count = len(self.calls)
+            for path in list(self.canon.rglob('*')) + list(self.profiles.glob('*')):
+                if path.is_file(): os.utime(path,(100,100))
+            self.pipeline('private','gen',thinking='off')
+            self.assertEqual(len(self.calls),count)
+            with self.assertRaises(ValueError):
+                self.pipeline('private','gen',thinking='on')
+
     def test_evaluator_equivalence_and_retrieval(self):
         self.assertTrue(equivalent({'type':'string','answer':' Cà-PHÊ! '},{'type':'string','answer':'cà phê'}))
         self.assertFalse(equivalent({'type':'string','answer':'ca phe'},{'type':'string','answer':'cà phê'}))

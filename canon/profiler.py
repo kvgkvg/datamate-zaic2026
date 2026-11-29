@@ -56,7 +56,9 @@ Keep the complete answer concise and within 4096 tokens. No shop-specific assump
 
 def save_profile(profile, path):
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_text(profile.model_dump_json(indent=2) + '\n', encoding='utf-8')
+    temporary = Path(path).with_suffix('.tmp')
+    temporary.write_text(profile.model_dump_json(indent=2) + '\n', encoding='utf-8')
+    temporary.replace(path)
 
 
 def load_profile(path):

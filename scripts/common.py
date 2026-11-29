@@ -5,6 +5,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DATA_ROOT = ROOT.parent
 
+SPLITS = {'train': 'train', 'public': 'public_test', 'private': 'private_test_v2'}
+
+
+def split_folder(split, data_root=DATA_ROOT):
+    """Resolve supported inference splits without using business identifiers."""
+    if split not in SPLITS:
+        raise ValueError(f'Unknown split: {split}')
+    return Path(data_root) / SPLITS[split]
+
 
 def read_jsonl(path):
     records = {}
@@ -18,8 +27,11 @@ def read_jsonl(path):
     return records
 
 
-def shops():
-    for split in ('train', 'public_test'):
-        for path in sorted((DATA_ROOT / split / 'data').iterdir()):
+def shops(splits=None, data_root=DATA_ROOT):
+    for split in (splits if splits is not None else SPLITS):
+        folder = split_folder(split, data_root)
+        if not (folder / 'data').is_dir():
+            continue
+        for path in sorted((folder / 'data').iterdir()):
             if path.is_dir():
-                yield split, path
+                yield folder.name, path

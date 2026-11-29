@@ -12,7 +12,7 @@ from engine.core import day
 from engine.measures import REGISTRY
 from engine.repair import parse_sample
 from llm.remote_runner import run_batch
-from scripts.common import ROOT, DATA_ROOT
+from scripts.common import ROOT, DATA_ROOT, SPLITS, split_folder
 from .common import read, write, append, repair
 from .prompt import Retriever, summarize, build_messages, request_schema
 from .vote import vote, decide
@@ -226,7 +226,7 @@ def run(split='train', stage='all', n=6, run_dir=None, data_root=DATA_ROOT, cano
     canon_dir = Path(canon_dir or ROOT/'artifacts/canon')
     profile_dir = Path(profile_dir or ROOT/'artifacts/profiles')
     bank = Path(bank or ROOT/'artifacts/exemplars/bank.jsonl')
-    source = data_root/('train' if split=='train' else 'public_test')
+    source = split_folder(split, data_root)
     questions = {q['id']:q for q in read(source/'questions.jsonl')}
     if limit:  # deterministic subset by id hash (for experiments)
         import hashlib as _h
@@ -235,23 +235,31 @@ def run(split='train', stage='all', n=6, run_dir=None, data_root=DATA_ROOT, cano
     if not questions: raise ValueError('No questions')
     rulebook = (source/'rulebook.md').read_text(encoding='utf-8-sig')
     # Bind resumable artifacts to their inputs; calibration alone may change at vote time.
-    files = [source/'questions.jsonl',source/'rulebook.md']
+    files = [source/'questions.jsonl',source/'rulebook.md',source/'calendar.csv']
     for shop in sorted({q['business_id'] for q in questions.values()}):
         files.extend(sorted((canon_dir/shop).glob('*')))
         files.append(profile_dir/f'{shop}.json')
     digest = hashlib.sha256()
     for path in files:
-        digest.update(str(path.resolve()).encode())
-        if path.exists(): digest.update(f'{path.stat().st_size}:{path.stat().st_mtime_ns}'.encode())
+        # Content identity survives copying/restoring a checkpoint on a new sandbox.
+        digest.update(str(path.relative_to(source) if path.is_relative_to(source)
+                          else path.relative_to(canon_dir) if path.is_relative_to(canon_dir)
+                          else path.relative_to(profile_dir)).encode())
+        if path.is_file():
+            with path.open('rb') as stream:
+                for chunk in iter(lambda: stream.read(1024*1024), b''): digest.update(chunk)
     for package in ('engine','pipeline','llm'):
         for path in sorted((ROOT/package).glob('*.py')): digest.update(path.read_bytes())
     if bank.exists(): digest.update(bank.read_bytes())
-    meta = dict(split=split,n=n,model=model,max_tokens=max_tokens,base_url=base_url,input_hash=digest.hexdigest())
+    meta = dict(split=split,n=n,model=model,max_tokens=max_tokens,base_url=base_url,
+                thinking=thinking,leave_shop_out=bool(leave_shop_out),input_hash=digest.hexdigest())
     meta_path = folder/'run.json'
     if stage in ('gen','all') and meta_path.exists() and json.loads(meta_path.read_text()) != meta:
         raise ValueError('Run inputs changed; use a new --run-dir')
     if stage in ('gen','all') or not meta_path.exists():
-        meta_path.write_text(json.dumps(meta,indent=2)+'\n')
+        temporary = meta_path.with_suffix('.tmp')
+        temporary.write_text(json.dumps(meta,indent=2)+'\n')
+        temporary.replace(meta_path)
     else:  # exec/vote may replay stored specs with newer engine code; record it
         (folder/'replay.json').write_text(json.dumps(meta,indent=2)+'\n')
     if stage in ('gen','all'):
@@ -270,7 +278,7 @@ def run(split='train', stage='all', n=6, run_dir=None, data_root=DATA_ROOT, cano
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--split',choices=['train','public'],required=True)
+    parser.add_argument('--split',choices=list(SPLITS),required=True)
     parser.add_argument('--stage',choices=['gen','exec','vote','all'],default='all')
     parser.add_argument('--n',type=int,default=6)
     for name in ('run-dir','data-root','canon-dir','profile-dir','bank','calibration'):
